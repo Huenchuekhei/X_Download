@@ -21,12 +21,22 @@ const DEFAULTS = {
   cloudSyncEnabled: false,
   cloudSyncDeleteLocal: true,
   cloudSyncTarget: "gdrive:X_Download",
+  cloudSyncProfile: "balanced",
 };
 
 const MEDIA_PAGE_SIZE = 240;
 const MAX_LOCAL_LOGS = 2000;
 const RING_C_SM = 2 * Math.PI * 14; // 87.9646
 const RING_C_LG = 2 * Math.PI * 36; // 226.1947
+
+const CLOUD_FAIL_REASONS = {
+  rate_limit: { label: "Google 限流", hint: "Google Drive API 触发限流，建议重试或配置个人专属 OAuth Client ID" },
+  quota: { label: "空间不足", hint: "Google Drive 空间已满，请释放云盘配额后重试" },
+  auth: { label: "授权失效", hint: "Google Drive OAuth 凭据失效，请重新运行 setup_gdrive.sh 授权" },
+  network: { label: "网络超时", hint: "服务器至 Google 网络连接中断或超时，重试通常可恢复" },
+  not_found: { label: "路径不存在", hint: "本地文件或云端目标目录不存在" },
+  other: { label: "同步失败", hint: "点击查看详情或重试" },
+};
 
 const REASONS = {
   timeout: { label: "连接超时", hint: "CDN 响应超时，重试通常能成功", retryable: true },
@@ -130,6 +140,9 @@ const state = {
   failedSelected: new Set(),
   failedSortKey: null,
   failedSortDir: 1,
+  failedSource: "download", // download | cloud
+  cloudFailedFilter: "all",
+  cloudFailedSearch: "",
   logs: [],
   logSeq: 0,
   logLevel: "all",
@@ -230,6 +243,7 @@ let pollTimer = null;
 let pollBusy = false;
 let envTimer = null;
 let drawerId = null;
+let drawerMode = "none"; // none | account | failure | cloud-sync
 let drawerHistory = null;
 let drawerHistoryOpen = false;
 let currentMediaPreview = null;
@@ -331,6 +345,9 @@ async function refreshFromServer() {
     if (wasSyncing && !nowSyncing) {
       const last = data?.env?.cloudSync?.lastSync;
       if (last && last.status === "ok") toast(last.summary || "Google Drive 同步已完成", "ok");
+      else if (last && last.status === "partial") toast(last.summary || "Google Drive 部分文件同步失败，请查看失败明细", "warn");
+      else if (last && last.status === "cancelled") toast(last.summary || "已停止 Google Drive 同步", "warn");
+      else if (last && last.status === "error") toast(last.summary || last.error || "Google Drive 同步失败", "bad");
     }
     if (wasThumbBackfilling && !nowThumbBackfilling) {
       toast("本地微缩略图缓存已补全", "ok");
@@ -399,10 +416,14 @@ function applyServerState(data) {
 
   render();
   renderEnvChips();
+  renderCloudSyncUI();
   renderTrafficRing(state.env.traffic);
   renderSidebarStorage();
   renderClock();
   scheduleEnvRefresh();
+  if (drawerMode === "cloud-sync" && !els.drawer.classList.contains("hidden")) {
+    refreshCloudSyncDrawer();
+  }
 
   if (Number(data.logSeq) > prevLogSeq && !(state.nav === "downloads" && state.view === "logs")) {
     state.logUnread = true;
@@ -469,6 +490,23 @@ function formatBytes(bytes) {
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
   if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`;
   return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+function formatSpeed(bps) {
+  const value = Number(bps) || 0;
+  if (value <= 0) return "—";
+  return `${formatBytes(value)}/s`;
+}
+
+function formatEta(sec) {
+  if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return "计算中";
+  const s = Math.max(0, Math.round(Number(sec)));
+  if (s < 60) return `${s}秒`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `${m}分${String(rem).padStart(2, "0")}秒`;
+  const h = Math.floor(m / 60);
+  return `${h}小时${String(m % 60).padStart(2, "0")}分`;
 }
 
 function formatWhen(stamp) {
@@ -1827,13 +1865,93 @@ function failureRowHtml(failure) {
   </div>`;
 }
 
+function setFailedSource(source) {
+  state.failedSource = source === "cloud" ? "cloud" : "download";
+  const isCloud = state.failedSource === "cloud";
+  $("failed-tab-download")?.classList.toggle("active", !isCloud);
+  $("failed-tab-cloud")?.classList.toggle("active", isCloud);
+  $("failed-tab-download")?.setAttribute("aria-selected", String(!isCloud));
+  $("failed-tab-cloud")?.setAttribute("aria-selected", String(isCloud));
+  $("failed-download-pane")?.classList.toggle("hidden", isCloud);
+  $("failed-cloud-pane")?.classList.toggle("hidden", !isCloud);
+  renderFailed();
+}
+
+function visibleCloudFailures() {
+  const raw = Array.isArray(state.env?.cloudSync?.failures) ? state.env.cloudSync.failures : [];
+  const q = state.cloudFailedSearch.trim().toLowerCase();
+  return raw.filter((f) => {
+    if (state.cloudFailedFilter !== "all" && f.reason !== state.cloudFailedFilter) return false;
+    if (q) {
+      const hay = `${f.filename || ""} ${f.user || ""} ${f.error || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function cloudFailureRowHtml(f) {
+  const info = CLOUD_FAIL_REASONS[f.reason] || CLOUD_FAIL_REASONS.other;
+  const syncing = Boolean(state.env?.cloudSync?.syncing);
+  const owner = f.user ? `@${f.user}` : "平铺目录";
+  const meta = [owner, f.size > 0 ? formatBytes(f.size) : "", f.failedAt ? shortWhen(f.failedAt) : ""].filter(Boolean).join(" · ");
+  const retryDis = syncing ? "disabled" : "";
+  return `<div class="cfrow" data-cfid="${f.id}">
+    <div class="cf-main">
+      <span class="f-name" title="${escapeHtml(f.relPath || f.filename)}">${escapeHtml(f.filename)}</span>
+      <span class="f-owner">${escapeHtml(meta)}</span>
+    </div>
+    <span class="fcell f-reason"><span class="reason reason-${escapeHtml(f.reason || "other")}">${escapeHtml(f.reasonLabel || info.label)}</span></span>
+    <span class="fcell f-tries">${Number(f.tries || 1)} 次</span>
+    <span class="cf-err" title="${escapeHtml(f.error || "")}">${escapeHtml(f.error || info.hint)}</span>
+    <span class="cf-ops">
+      <button class="btn ghost btn-sm" data-cfact="retry" data-cfid="${f.id}" type="button" ${retryDis}>重试</button>
+      <button class="iconbtn danger" data-cfact="clear" data-cfid="${f.id}" type="button" title="忽略" aria-label="忽略 ${escapeHtml(f.filename)}">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </span>
+  </div>`;
+}
+
+function renderCloudFailures() {
+  const all = Array.isArray(state.env?.cloudSync?.failures) ? state.env.cloudSync.failures : [];
+  const counts = { all: all.length, rate_limit: 0, network: 0, quota: 0, auth: 0, other: 0 };
+  all.forEach((f) => {
+    const r = f.reason || "other";
+    if (counts[r] !== undefined) counts[r] += 1;
+    else counts.other += 1;
+  });
+  Object.entries(counts).forEach(([k, v]) => {
+    const el = $(`cf-${k}`);
+    if (el) el.textContent = String(v);
+  });
+
+  const list = $("cloud-failed-list");
+  const empty = $("cloud-failed-empty");
+  const visible = visibleCloudFailures();
+  if (list) list.innerHTML = visible.map(cloudFailureRowHtml).join("");
+  if (empty) empty.classList.toggle("hidden", all.length > 0 && visible.length > 0);
+  if (empty && all.length > 0 && visible.length === 0) {
+    empty.classList.remove("hidden");
+  }
+
+  const syncing = Boolean(state.env?.cloudSync?.syncing);
+  if ($("btn-cloud-failed-retry-all")) $("btn-cloud-failed-retry-all").disabled = syncing || all.length === 0;
+  if ($("btn-cloud-failed-clear")) $("btn-cloud-failed-clear").disabled = all.length === 0;
+}
+
 function renderFailed() {
   const items = visibleFailures();
   els.failedList.innerHTML = items.map(failureRowHtml).join("");
   const pending = pendingFailures();
+  const cloudAll = Array.isArray(state.env?.cloudSync?.failures) ? state.env.cloudSync.failures : [];
+  const totalCombined = pending.length + cloudAll.length;
+
   els.failedEmpty.classList.toggle("hidden", pending.length > 0);
-  els.failedCount.textContent = String(pending.length);
-  els.failedCount.classList.toggle("count-zero", pending.length === 0);
+  if ($("failed-tab-dl-count")) $("failed-tab-dl-count").textContent = String(pending.length);
+  if ($("failed-tab-cloud-count")) $("failed-tab-cloud-count").textContent = String(cloudAll.length);
+  els.failedCount.textContent = String(totalCombined);
+  els.failedCount.classList.toggle("count-zero", totalCombined === 0);
 
   const byReason = { all: pending.length, timeout: 0, network: 0, forbidden: 0, exhausted: 0 };
   pending.forEach((f) => {
@@ -1858,6 +1976,8 @@ function renderFailed() {
   els.btnFailedDiscard.disabled = state.failedSelected.size === 0;
   const visibleIds = items.map((f) => f.id);
   els.failedSelectAll.checked = visibleIds.length > 0 && visibleIds.every((id) => state.failedSelected.has(id));
+
+  renderCloudFailures();
 }
 
 async function retryFailures(ids, auto) {
@@ -1979,6 +2099,12 @@ function syncSettingsInputs() {
   els.setCloudEnabled.checked = Boolean(s.cloudSyncEnabled);
   els.setCloudDeleteLocal.checked = s.cloudSyncDeleteLocal !== false;
   if (document.activeElement !== els.setCloudTarget) els.setCloudTarget.value = s.cloudSyncTarget || "gdrive:X_Download";
+  const activeProf = s.cloudSyncProfile || "balanced";
+  document.querySelectorAll("[data-cloud-profile]").forEach((btn) => {
+    const on = btn.dataset.cloudProfile === activeProf;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", String(on));
+  });
 
   const per = s.layout !== "flat";
   $("layout-per-user").classList.toggle("active", per);
@@ -2074,12 +2200,23 @@ function renderEnvChips() {
   }
 
   const cs = env.cloudSync || {};
+  const prog = cs.progress || {};
+  const failedCount = Number(cs.failedCount || 0);
+  const pct = Math.round(Number(prog.percent || 0));
   const cloudChip = $("env-cloud");
   if (cloudChip) {
     const cloudDot = cloudChip.querySelector(".dot");
     if (cs.syncing) {
-      cloudDot.className = "dot dot-warn";
-      $("env-cloud-text").textContent = "云盘同步中…";
+      cloudDot.className = "dot dot-cloud";
+      if (prog.phase === "uploading") {
+        const spd = prog.speedBps > 0 ? ` · ${formatSpeed(prog.speedBps)}` : "";
+        $("env-cloud-text").textContent = `同步 ${pct}%${spd}`;
+      } else {
+        $("env-cloud-text").textContent = prog.phaseLabel || "云盘同步中…";
+      }
+    } else if (failedCount > 0) {
+      cloudDot.className = "dot dot-bad";
+      $("env-cloud-text").textContent = `云盘失败 ${failedCount} 项`;
     } else if (!cs.targetConfigured) {
       cloudDot.className = "dot dot-warn";
       $("env-cloud-text").textContent = "Drive 未授权";
@@ -2093,7 +2230,8 @@ function renderEnvChips() {
   }
 
   if (els.cloudStatusTag) {
-    if (cs.syncing) { els.cloudStatusTag.textContent = "同步中…"; els.cloudStatusTag.className = "tag tag-warn"; }
+    if (cs.syncing) { els.cloudStatusTag.textContent = `同步中 ${pct}%`; els.cloudStatusTag.className = "tag tag-accent"; }
+    else if (failedCount > 0) { els.cloudStatusTag.textContent = `失败 ${failedCount} 项`; els.cloudStatusTag.className = "tag tag-bad"; }
     else if (!cs.targetConfigured) { els.cloudStatusTag.textContent = "待授权"; els.cloudStatusTag.className = "tag tag-warn"; }
     else if (state.settings.cloudSyncEnabled) { els.cloudStatusTag.textContent = "自动同步中"; els.cloudStatusTag.className = "tag tag-ok"; }
     else { els.cloudStatusTag.textContent = "已连接 (未开启)"; els.cloudStatusTag.className = "tag"; }
@@ -2114,7 +2252,10 @@ function renderEnvChips() {
   const last = cs.lastSync || {};
   if (els.cloudSyncSummary) {
     if (cs.syncing) {
-      els.cloudSyncSummary.textContent = "正在将媒体上传至 Google Drive 并回写预览直链…";
+      const liveParts = [prog.phaseLabel || "正在同步至 Google Drive"];
+      if (prog.totalFiles > 0) liveParts.push(`${prog.doneFiles || 0}/${prog.totalFiles} 文件`);
+      if (prog.speedBps > 0) liveParts.push(formatSpeed(prog.speedBps));
+      els.cloudSyncSummary.textContent = liveParts.join(" · ");
       els.cloudSyncSummary.classList.add("is-active");
     } else if (last.at && last.summary) {
       const baseSummary = `${last.at} · ${last.summary}`;
@@ -2170,6 +2311,151 @@ function renderEnvChips() {
   }
 
   if ($("server-url-text")) $("server-url-text").textContent = window.location.host || "XDL";
+}
+
+function renderCloudSyncUI() {
+  const cs = state.env?.cloudSync || {};
+  const prog = cs.progress || {};
+  const syncing = Boolean(cs.syncing);
+  const failedCount = Number(cs.failedCount || 0);
+  const last = cs.lastSync || {};
+  const pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
+  const pctInt = Math.round(pct);
+  const phaseMap = {
+    scanning: "扫描中",
+    thumbs: "缩略图",
+    uploading: "上传中",
+    reconciling: "核对中",
+  };
+  const phaseText = phaseMap[prog.phase] || "同步中";
+
+  const metaParts = [];
+  if (prog.totalFiles > 0) metaParts.push(`${prog.doneFiles || 0}/${prog.totalFiles} 文件`);
+  if (prog.totalBytes > 0) metaParts.push(`${formatBytes(prog.bytes || 0)}/${formatBytes(prog.totalBytes)}`);
+  else if (prog.reconcileTotal > 0) metaParts.push(`目录 ${prog.reconcileDone || 0}/${prog.reconcileTotal}`);
+  if (prog.speedBps > 0) metaParts.push(formatSpeed(prog.speedBps));
+  if (prog.etaSec !== null && prog.etaSec !== undefined && prog.phase === "uploading") {
+    metaParts.push(`剩余 ${formatEta(prog.etaSec)}`);
+  }
+  const metaLine = metaParts.join(" · ");
+
+  const activeFiles = Array.isArray(prog.activeTransfers) ? prog.activeTransfers : [];
+  let subLine = "";
+  if (activeFiles.length > 0) {
+    subLine = `正在上传：${activeFiles.slice(0, 2).map((t) => `${t.name} (${Math.round(t.percent || 0)}%)`).join("、")}${activeFiles.length > 2 ? ` 等 ${activeFiles.length} 个` : ""}`;
+  } else if (prog.scope || cs.target) {
+    subLine = [prog.scope, cs.target].filter(Boolean).join(" → ");
+  }
+
+  // 1. Sidebar live widget
+  const sbLive = $("sidebar-sync-live");
+  if (sbLive) {
+    sbLive.classList.toggle("hidden", !syncing && failedCount === 0);
+    if (syncing) {
+      sbLive.classList.remove("is-error");
+      if ($("sidebar-sync-text")) {
+        $("sidebar-sync-text").textContent = prog.phase === "uploading"
+          ? `同步中 ${pctInt}%`
+          : (prog.phaseLabel || `${phaseText}…`);
+      }
+      if ($("sidebar-sync-speed")) {
+        $("sidebar-sync-speed").textContent = prog.speedBps > 0
+          ? formatSpeed(prog.speedBps)
+          : (prog.totalFiles > 0 ? `${prog.doneFiles || 0}/${prog.totalFiles}` : "");
+      }
+      if ($("sidebar-sync-fill")) {
+        $("sidebar-sync-fill").style.width = `${Math.max(4, pct)}%`;
+      }
+    } else if (failedCount > 0) {
+      sbLive.classList.add("is-error");
+      if ($("sidebar-sync-text")) $("sidebar-sync-text").textContent = `云盘失败 ${failedCount} 项`;
+      if ($("sidebar-sync-speed")) $("sidebar-sync-speed").textContent = "查看 →";
+    }
+  }
+
+  // 2. Downloads view live cloud sync bar
+  const bar = $("cloud-sync-bar");
+  if (bar) {
+    bar.classList.toggle("hidden", !syncing && failedCount === 0);
+    if (syncing) {
+      bar.classList.remove("is-error");
+      if ($("csb-phase")) $("csb-phase").textContent = phaseText;
+      if ($("csb-title")) $("csb-title").textContent = prog.phaseLabel || "正在同步至 Google Drive";
+      if ($("csb-meta")) $("csb-meta").textContent = metaLine;
+      $("csb-track-row")?.classList.remove("hidden");
+      if ($("csb-fill")) $("csb-fill").style.width = `${pct}%`;
+      if ($("csb-pct")) $("csb-pct").textContent = `${pctInt}%`;
+      $("csb-progressbar")?.setAttribute("aria-valuenow", String(pctInt));
+      if ($("csb-sub")) $("csb-sub").textContent = subLine;
+      $("btn-csb-cancel")?.classList.remove("hidden");
+      $("btn-csb-retry")?.classList.add("hidden");
+    } else if (failedCount > 0) {
+      bar.classList.add("is-error");
+      const first = (cs.failures || [])[0] || {};
+      if ($("csb-phase")) $("csb-phase").textContent = "同步异常";
+      if ($("csb-title")) $("csb-title").textContent = `Google Drive 有 ${failedCount} 个文件上传失败`;
+      if ($("csb-meta")) $("csb-meta").textContent = last.at || "";
+      $("csb-track-row")?.classList.add("hidden");
+      if ($("csb-sub")) {
+        const reasonLbl = first.reasonLabel || (CLOUD_FAIL_REASONS[first.reason]?.label) || "同步失败";
+        $("csb-sub").textContent = first.filename ? `${first.filename} (${reasonLbl})：${first.error || ""}` : (last.error || "");
+      }
+      $("btn-csb-cancel")?.classList.add("hidden");
+      $("btn-csb-retry")?.classList.remove("hidden");
+    }
+  }
+
+  // 3. Settings card: speed profile hint, OAuth tip, live box & failure box
+  const prof = cs.profile || {};
+  if ($("cloud-profile-hint") && prof.transfers) {
+    const baseHint = `${prof.transfers} 并发 · ${prof.drive_chunk_size || "32M"} 分片 · ${prof.buffer_size || "8M"} 缓冲`;
+    const limitHint = Number(prof.cgroupLimitMb || 0) > 0
+      ? ` · 限额 ${prof.cgroupLimitMb}M${prof.memoryCapped ? " (已保护)" : ""}`
+      : (prof.memoryCapped ? " (低内存保护)" : "");
+    $("cloud-profile-hint").textContent = baseHint + limitHint;
+  }
+
+  const cidTip = $("cloud-clientid-tip");
+  if (cidTip) {
+    const showTip = Boolean(cs.targetConfigured && cs.isDrive);
+    cidTip.classList.toggle("hidden", !showTip);
+    if (showTip) {
+      const hasCid = Boolean(cs.hasCustomClientId);
+      cidTip.classList.toggle("is-ok", hasCid);
+      cidTip.querySelector(".code-copy-row")?.classList.toggle("hidden", hasCid);
+      if ($("cloud-clientid-text")) {
+        if (hasCid) {
+          $("cloud-clientid-text").textContent = "✅ 已配置个人专属 OAuth Client ID（独立配额高速通道）";
+        } else if (Number(last.rateLimitHits || 0) > 0) {
+          $("cloud-clientid-text").textContent = `⚠️ 最近同步触发 ${last.rateLimitHits} 次 Google 限流！强烈建议运行下方命令配置免费个人 OAuth Client ID 提速：`;
+        } else {
+          $("cloud-clientid-text").textContent = "💡 当前使用 rclone 共享 Client ID，多文件上传易受公共限流。建议配置个人免费 OAuth Client ID 提速：";
+        }
+      }
+    }
+  }
+
+  const liveBox = $("cloud-live-box");
+  if (liveBox) {
+    liveBox.classList.toggle("hidden", !syncing);
+    if (syncing) {
+      if ($("cloud-live-phase")) $("cloud-live-phase").textContent = phaseText;
+      if ($("cloud-live-title")) $("cloud-live-title").textContent = `${pctInt}% · ${prog.phaseLabel || "同步中"}`;
+      if ($("cloud-live-meta")) $("cloud-live-meta").textContent = metaLine;
+      if ($("cloud-live-fill")) $("cloud-live-fill").style.width = `${pct}%`;
+      if ($("cloud-live-sub")) $("cloud-live-sub").textContent = subLine;
+    }
+  }
+
+  const failBox = $("cloud-fail-box");
+  if (failBox) {
+    failBox.classList.toggle("hidden", syncing || failedCount === 0);
+    if (!syncing && failedCount > 0) {
+      const first = (cs.failures || [])[0] || {};
+      if ($("cloud-fail-title")) $("cloud-fail-title").textContent = `有 ${failedCount} 个文件上传失败`;
+      if ($("cloud-fail-sub")) $("cloud-fail-sub").textContent = first.filename ? `示例：${first.filename} · ${first.reasonLabel || "失败"}` : "";
+    }
+  }
 }
 
 /* ---------- Drawers ---------- */
@@ -2246,6 +2532,7 @@ function openDrawer(id) {
   const item = state.queue.find((entry) => entry.id === id);
   if (!item) return;
   if (els.drawer.classList.contains("hidden")) drawerReturnFocus = document.activeElement;
+  drawerMode = "account";
   drawerId = id;
   drawerHistory = null;
   drawerHistoryOpen = false;
@@ -2256,7 +2543,7 @@ function openDrawer(id) {
   $("drawer-close").focus();
   api(`/api/history?user=${encodeURIComponent(item.user)}&limit=50`)
     .then((data) => {
-      if (drawerId !== id || !data) return;
+      if (drawerMode !== "account" || drawerId !== id || !data) return;
       drawerHistory = data;
       const current = state.queue.find((entry) => entry.id === id);
       if (current) renderDrawer(current);
@@ -2266,6 +2553,7 @@ function openDrawer(id) {
 
 function openFailureDrawer(failure) {
   if (els.drawer.classList.contains("hidden")) drawerReturnFocus = document.activeElement;
+  drawerMode = "failure";
   drawerId = null;
   const reason = REASONS[failure.reason] || REASONS.network;
   const exhausted = isExhausted(failure);
@@ -2288,10 +2576,117 @@ function openFailureDrawer(failure) {
   $("drawer-close").focus();
 }
 
+function refreshCloudSyncDrawer() {
+  const cs = state.env?.cloudSync || {};
+  const prog = cs.progress || {};
+  const syncing = Boolean(cs.syncing);
+  const failures = Array.isArray(cs.failures) ? cs.failures : [];
+  const last = cs.lastSync || {};
+  const prof = cs.profile || {};
+  const activeTransfers = Array.isArray(prog.activeTransfers) ? prog.activeTransfers : [];
+  const pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
+  const prevScroll = els.drawerBody.scrollTop;
+
+  const statusText = syncing
+    ? (prog.phaseLabel || "同步中…")
+    : (last.summary || (failures.length ? `有 ${failures.length} 个文件待处理` : "空闲"));
+  const fileStat = syncing
+    ? (prog.totalFiles > 0 ? `${prog.doneFiles || 0} / ${prog.totalFiles} 个 · ${formatBytes(prog.bytes || 0)} / ${formatBytes(prog.totalBytes || 0)}` : "核对中…")
+    : (last.at ? `${last.at} · 上传 ${last.uploaded || 0} 个` : "—");
+  const speedText = syncing
+    ? (prog.speedBps > 0 ? `${formatSpeed(prog.speedBps)} · ETA ${formatEta(prog.etaSec)}` : "测速中…")
+    : (last.avgSpeedBps > 0 ? `均速 ${formatSpeed(last.avgSpeedBps)}` : "—");
+  const profText = prof.label
+    ? `${prof.label} (${prof.transfers} 并发 · ${prof.drive_chunk_size} 分片 · ${prof.buffer_size || "8M"} 缓冲${prof.cgroupLimitMb ? ` · 限额 ${prof.cgroupLimitMb}M` : ""}${prof.memoryCapped ? " · 已保护降级" : ""})`
+    : "均衡";
+  const oauthText = cs.isDrive
+    ? (cs.hasCustomClientId ? "专属 Client ID (高速)" : "共享 Client ID (建议升级)")
+    : (cs.targetRemote || "rclone");
+
+  const activeHtml = syncing && activeTransfers.length > 0
+    ? `<div class="drawer-section-head"><p class="drawer-section-title">正在上传 (${activeTransfers.length})</p></div>
+       <div class="cloud-transfer-list">${activeTransfers.map((t) => {
+         const tp = Math.round(Number(t.percent || 0));
+         const meta = [formatBytes(t.bytes || 0) + (t.size > 0 ? "/" + formatBytes(t.size) : ""), t.speedBps > 0 ? formatSpeed(t.speedBps) : ""].filter(Boolean).join(" · ");
+         return `<div class="cloud-transfer-item">
+           <div class="cti-head"><span class="cti-name" title="${escapeHtml(t.relPath || t.name)}">${escapeHtml(t.name)}</span><span class="cti-meta">${tp}%${meta ? " · " + escapeHtml(meta) : ""}</span></div>
+           <div class="cloud-mini-track"><div class="cloud-mini-fill" style="width:${tp}%"></div></div>
+         </div>`;
+       }).join("")}</div>`
+    : "";
+
+  const liveProgressHtml = syncing
+    ? `<div class="csb-track-row"><div class="csb-track"><div class="csb-fill" style="width:${pct}%"></div></div><span class="csb-pct mono">${Math.round(pct)}%</span></div>`
+    : "";
+
+  const oauthTipHtml = (cs.isDrive && !cs.hasCustomClientId)
+    ? `<div class="cloud-tip-banner"><p>当前使用 rclone 共享 OAuth Client ID，若遇限流或偏慢，可在服务器运行 <code class="mono">bash /opt/X_Download/setup_gdrive.sh --upgrade-client-id</code> 解除限制。</p></div>`
+    : "";
+
+  const failHtml = failures.length > 0
+    ? `<div class="drawer-section-head">
+         <p class="drawer-section-title">同步失败明细 (${failures.length})</p>
+         <button class="linkbtn" type="button" data-csdrawer-act="open-failed-tab">在列表查看</button>
+       </div>
+       <div class="cloud-transfer-list">${failures.slice(0, 60).map((f) => {
+         const info = CLOUD_FAIL_REASONS[f.reason] || CLOUD_FAIL_REASONS.other;
+         return `<div class="cloud-drawer-fail">
+           <div class="cdf-head">
+             <span class="cdf-name">${escapeHtml(f.filename)}</span>
+             <span class="reason reason-${escapeHtml(f.reason || "other")}">${escapeHtml(f.reasonLabel || info.label)}</span>
+           </div>
+           <div class="cdf-err">${escapeHtml(f.error || info.hint)}</div>
+           <div class="cdf-foot">
+             <span>${escapeHtml([f.user ? "@" + f.user : "", f.size > 0 ? formatBytes(f.size) : "", `已试 ${f.tries || 1} 次`].filter(Boolean).join(" · "))}</span>
+             <span>
+               <button class="linkbtn" type="button" data-csdrawer-act="retry-one" data-cfid="${f.id}" ${syncing ? "disabled" : ""}>重试</button>
+               <button class="linkbtn" type="button" data-csdrawer-act="clear-one" data-cfid="${f.id}">忽略</button>
+             </span>
+           </div>
+         </div>`;
+       }).join("")}</div>`
+    : '<p class="drawer-note">当前没有 Google Drive 上传失败记录。</p>';
+
+  els.drawerBody.innerHTML = `
+    <dl class="kv">
+      <dt>当前状态</dt><dd>${escapeHtml(statusText)}</dd>
+      <dt>文件进度</dt><dd class="mono">${escapeHtml(fileStat)}</dd>
+      <dt>传输速率</dt><dd class="mono">${escapeHtml(speedText)}</dd>
+      <dt>速率档位</dt><dd>${escapeHtml(profText)}</dd>
+      <dt>OAuth 通道</dt><dd>${escapeHtml(oauthText)}</dd>
+      <dt>目标目录</dt><dd class="mono">${escapeHtml(cs.target || state.settings.cloudSyncTarget || "gdrive:X_Download")}</dd>
+    </dl>
+    ${liveProgressHtml}
+    <div class="drawer-actions">
+      ${syncing
+        ? '<button class="btn danger-ghost btn-sm" data-csdrawer-act="cancel" type="button">停止同步</button>'
+        : '<button class="btn primary btn-sm" data-csdrawer-act="sync-now" type="button">同步并核对云盘</button>'}
+      ${failures.length > 0 ? `<button class="btn ghost btn-sm" data-csdrawer-act="retry-all" type="button" ${syncing ? "disabled" : ""}>重试全部失败 (${failures.length})</button>` : ""}
+      ${failures.length > 0 ? '<button class="btn danger-ghost btn-sm" data-csdrawer-act="clear-all" type="button">清空失败</button>' : ""}
+      <button class="btn ghost btn-sm" data-csdrawer-act="go-settings" type="button">云盘设置</button>
+    </div>
+    ${oauthTipHtml}
+    ${activeHtml}
+    ${failHtml}`;
+  els.drawerBody.scrollTop = prevScroll;
+}
+
+function openCloudSyncDrawer() {
+  if (els.drawer.classList.contains("hidden")) drawerReturnFocus = document.activeElement;
+  drawerMode = "cloud-sync";
+  drawerId = null;
+  els.drawerTitle.textContent = "Google Drive 同步详情";
+  refreshCloudSyncDrawer();
+  els.drawer.classList.remove("hidden");
+  els.drawerBackdrop.classList.remove("hidden");
+  $("drawer-close").focus();
+}
+
 function closeDrawer() {
   const wasOpen = !els.drawer.classList.contains("hidden");
   const returnFocus = drawerReturnFocus;
   drawerReturnFocus = null;
+  drawerMode = "none";
   drawerId = null;
   els.drawer.classList.add("hidden");
   els.drawerBackdrop.classList.add("hidden");
@@ -2729,7 +3124,11 @@ function bindEvents() {
     if (target) setTimeout(() => target.scrollIntoView({ behavior: "smooth", block: "nearest" }), 60);
   }
   $("env-cookies")?.addEventListener("click", () => jumpToSetting("#cookie-panel"));
-  $("env-cloud")?.addEventListener("click", () => jumpToSetting("#cloud-panel"));
+  $("env-cloud")?.addEventListener("click", () => {
+    const cs = state.env?.cloudSync || {};
+    if (cs.syncing || Number(cs.failedCount || 0) > 0) openCloudSyncDrawer();
+    else jumpToSetting("#cloud-panel");
+  });
   $("env-filter")?.addEventListener("click", () => jumpToSetting("#filter-panel"));
 
   $("server-url-chip")?.addEventListener("click", async () => {
@@ -3065,7 +3464,66 @@ function bindEvents() {
     } else if (act === "detail") openFailureDrawer(failure);
   });
 
-  // Cloud Sync (Settings)
+  // Cloud Sync (Settings, Sidebar, Live Banner & Cloud Failures)
+  async function triggerCloudRetry(ids) {
+    const res = await postState("/api/cloud-sync/retry", ids ? { ids } : {});
+    if (res) {
+      startPolling();
+      toast(ids && ids.length ? "已触发失败文件定向重传…" : "正在重传全部失败的 Google Drive 文件…", "ok");
+    }
+  }
+  async function triggerCloudCancel() {
+    const res = await postState("/api/cloud-sync/cancel", {});
+    if (res) toast("已请求停止 Google Drive 同步", "warn");
+  }
+  async function triggerCloudFailuresClear(payload) {
+    const res = await postState("/api/cloud-sync/failures/clear", payload);
+    if (res) toast("已清理云盘失败记录", "ok");
+  }
+
+  $("failed-tab-download")?.addEventListener("click", () => setFailedSource("download"));
+  $("failed-tab-cloud")?.addEventListener("click", () => setFailedSource("cloud"));
+  document.querySelectorAll(".chip[data-cloud-reason]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.cloudFailedFilter = chip.dataset.cloudReason || "all";
+      document.querySelectorAll(".chip[data-cloud-reason]").forEach((o) => {
+        const active = o === chip;
+        o.classList.toggle("active", active);
+        o.setAttribute("aria-pressed", String(active));
+      });
+      renderCloudFailures();
+    });
+  });
+  $("cloud-failed-search")?.addEventListener("input", () => {
+    state.cloudFailedSearch = $("cloud-failed-search").value || "";
+    renderCloudFailures();
+  });
+  $("btn-cloud-failed-retry-all")?.addEventListener("click", () => triggerCloudRetry(null));
+  $("btn-cloud-failed-drawer")?.addEventListener("click", openCloudSyncDrawer);
+  $("btn-cloud-failed-clear")?.addEventListener("click", () => triggerCloudFailuresClear({ all: true }));
+  $("cloud-failed-list")?.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-cfact]");
+    if (!btn) return;
+    const id = Number(btn.dataset.cfid);
+    if (btn.dataset.cfact === "retry") triggerCloudRetry([id]);
+    else if (btn.dataset.cfact === "clear") triggerCloudFailuresClear({ ids: [id] });
+  });
+
+  $("sidebar-sync-live")?.addEventListener("click", openCloudSyncDrawer);
+  $("btn-csb-detail")?.addEventListener("click", openCloudSyncDrawer);
+  $("btn-cloud-live-detail")?.addEventListener("click", openCloudSyncDrawer);
+  $("btn-cloud-fail-detail")?.addEventListener("click", openCloudSyncDrawer);
+  $("btn-csb-cancel")?.addEventListener("click", triggerCloudCancel);
+  $("btn-cloud-live-cancel")?.addEventListener("click", triggerCloudCancel);
+  $("btn-csb-retry")?.addEventListener("click", () => triggerCloudRetry(null));
+  $("btn-cloud-fail-retry")?.addEventListener("click", () => triggerCloudRetry(null));
+  document.querySelectorAll("[data-cloud-profile]").forEach((btn) => {
+    btn.addEventListener("click", () => commitSettings({ cloudSyncProfile: btn.dataset.cloudProfile }));
+  });
+  $("btn-copy-upgrade-cmd")?.addEventListener("click", () => {
+    copyTextWithToast($("cloud-upgrade-cmd")?.textContent.trim(), "已复制专属 OAuth 加速命令");
+  });
+
   $("btn-copy-setup-cmd").addEventListener("click", async () => {
     const cmd = $("cloud-setup-cmd").textContent.trim();
     try { await navigator.clipboard.writeText(cmd); toast("已复制授权命令", "ok"); }
@@ -3308,6 +3766,41 @@ function bindEvents() {
   $("drawer-close").addEventListener("click", closeDrawer);
   els.drawerBackdrop.addEventListener("click", closeDrawer);
   els.drawerBody.addEventListener("click", async (event) => {
+    const csBtn = event.target.closest("[data-csdrawer-act]");
+    if (csBtn) {
+      const act = csBtn.dataset.csdrawerAct;
+      const cfid = Number(csBtn.dataset.cfid);
+      if (act === "cancel") {
+        const res = await postState("/api/cloud-sync/cancel", {});
+        if (res) toast("已请求停止 Google Drive 同步", "warn");
+      } else if (act === "sync-now") {
+        const res = await postState("/api/cloud-sync/run", {});
+        if (res) { startPolling(); toast("正在同步并核对 Google Drive 文件…", "ok"); }
+      } else if (act === "retry-one" && cfid) {
+        const res = await postState("/api/cloud-sync/retry", { ids: [cfid] });
+        if (res) { startPolling(); toast("已触发该文件重传…", "ok"); }
+      } else if (act === "retry-all") {
+        const res = await postState("/api/cloud-sync/retry", {});
+        if (res) { startPolling(); toast("正在重传全部失败文件…", "ok"); }
+      } else if (act === "clear-one" && cfid) {
+        const res = await postState("/api/cloud-sync/failures/clear", { ids: [cfid] });
+        if (res) toast("已忽略该条失败记录", "ok");
+      } else if (act === "clear-all") {
+        const res = await postState("/api/cloud-sync/failures/clear", { all: true });
+        if (res) toast("已清空云盘失败记录", "ok");
+      } else if (act === "go-settings") {
+        closeDrawer();
+        setNav("settings");
+        setTimeout(() => $("cloud-panel")?.scrollIntoView({ behavior: "smooth", block: "nearest" }), 60);
+      } else if (act === "open-failed-tab") {
+        closeDrawer();
+        setNav("downloads");
+        setView("failed");
+        setFailedSource("cloud");
+      }
+      return;
+    }
+
     const fBtn = event.target.closest("[data-fdrawer-act]");
     if (fBtn) {
       const id = Number(fBtn.dataset.fid);

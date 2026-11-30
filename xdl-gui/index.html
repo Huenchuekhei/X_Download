@@ -84,6 +84,13 @@
         </div>
         <div class="sw-bar"><div class="sw-fill" id="sidebar-drive-fill"></div></div>
         <div class="sw-meta mono" id="sidebar-drive-label">检测云盘配额…</div>
+        <button class="sw-sync-live hidden" id="sidebar-sync-live" type="button" title="点击查看 Google Drive 同步详情">
+          <div class="sw-sync-top">
+            <span class="sw-sync-text" id="sidebar-sync-text">同步中 0%</span>
+            <span class="sw-sync-speed mono" id="sidebar-sync-speed"></span>
+          </div>
+          <div class="sw-bar sw-bar-live"><div class="sw-fill sw-fill-live" id="sidebar-sync-fill"></div></div>
+        </button>
       </div>
 
       <div class="storage-widget">
@@ -443,6 +450,29 @@
             <span class="sb-right mono" id="sb-time">已用 00:00</span>
           </div>
 
+          <!-- Live Google Drive Sync & Failure Banner -->
+          <div class="cloud-sync-bar hidden" id="cloud-sync-bar" aria-live="polite">
+            <div class="csb-main">
+              <div class="csb-top">
+                <span class="csb-phase" id="csb-phase">上传中</span>
+                <strong class="csb-title" id="csb-title">Google Drive 同步中</strong>
+                <span class="csb-meta mono" id="csb-meta"></span>
+              </div>
+              <div class="csb-track-row" id="csb-track-row">
+                <div class="csb-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="csb-progressbar">
+                  <div class="csb-fill" id="csb-fill"></div>
+                </div>
+                <span class="csb-pct mono" id="csb-pct">0%</span>
+              </div>
+              <div class="csb-sub mono" id="csb-sub"></div>
+            </div>
+            <div class="csb-actions">
+              <button class="btn ghost btn-sm" id="btn-csb-detail" type="button">查看详情</button>
+              <button class="btn primary btn-sm hidden" id="btn-csb-retry" type="button">重试失败</button>
+              <button class="btn danger-ghost btn-sm hidden" id="btn-csb-cancel" type="button">停止</button>
+            </div>
+          </div>
+
           <!-- Round Summary Banner -->
           <div class="roundbar hidden" id="roundbar">
             <div class="rb-text">
@@ -543,44 +573,86 @@
 
           <!-- Subtab 3: Failed Queue -->
           <div id="failed-view" class="tab-view hidden" role="tabpanel" aria-labelledby="view-failed">
-            <div class="explain">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-5"/><path d="M12 8h.01"/></svg>
-              <span>失败项按推文与媒体粒度精确记录，重试时不会重复抓取已成功的媒体</span>
-            </div>
-
-            <div class="toolbar">
-              <div class="chips" role="group" aria-label="按失败原因筛选">
-                <button class="chip active" data-reason="all" aria-pressed="true" type="button">全部 <b id="f-all">0</b></button>
-                <button class="chip" data-reason="timeout" aria-pressed="false" type="button">超时 <b id="f-timeout">0</b></button>
-                <button class="chip" data-reason="network" aria-pressed="false" type="button">网络 <b id="f-network">0</b></button>
-                <button class="chip" data-reason="forbidden" aria-pressed="false" type="button">权限 <b id="f-forbidden">0</b></button>
-                <button class="chip" data-reason="exhausted" aria-pressed="false" type="button">不可重试 <b id="f-exhausted">0</b></button>
+            <div class="failed-source-bar">
+              <div class="seg seg-compact" role="tablist" aria-label="失败来源切换">
+                <button class="seg-btn active" id="failed-tab-download" type="button" role="tab" aria-selected="true">X 下载失败 <b class="mono" id="failed-tab-dl-count">0</b></button>
+                <button class="seg-btn" id="failed-tab-cloud" type="button" role="tab" aria-selected="false">云盘上传失败 <b class="mono" id="failed-tab-cloud-count">0</b></button>
               </div>
-              <input class="search" id="failed-search" type="search" placeholder="搜索失败文件" aria-label="搜索失败文件">
             </div>
 
-            <div class="actions-bar failed-actions-bar">
-              <button class="btn primary btn-sm" id="btn-failed-retry" type="button">
-                <span id="btn-failed-retry-label">重试全部失败</span>
-              </button>
-              <button class="btn ghost btn-sm" id="btn-failed-retry-selected" type="button" disabled>重试所选</button>
-              <button class="btn ghost btn-sm" id="btn-failed-export" type="button">导出清单</button>
-              <button class="btn danger-ghost btn-sm" id="btn-failed-discard" type="button" disabled>放弃所选</button>
-            </div>
-
-            <div class="table-wrap">
-              <div class="fhead">
-                <span class="fcell f-check"><input class="m-check" type="checkbox" id="failed-select-all" aria-label="全选失败文件"></span>
-                <span class="fcell f-file"><button class="sortbtn" id="fsort-file" type="button">失败文件 <span class="arrow" id="fsort-file-arrow"></span></button></span>
-                <span class="fcell f-reason"><button class="sortbtn" id="fsort-reason" type="button">原因 <span class="arrow" id="fsort-reason-arrow"></span></button></span>
-                <span class="fcell f-tries"><button class="sortbtn" id="fsort-tries" type="button">已试 <span class="arrow" id="fsort-tries-arrow"></span></button></span>
-                <span class="fcell f-state">状态</span>
-                <span class="fcell f-ops">操作</span>
+            <div id="failed-download-pane">
+              <div class="explain">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-5"/><path d="M12 8h.01"/></svg>
+                <span>失败项按推文与媒体粒度精确记录，重试时不会重复抓取已成功的媒体</span>
               </div>
-              <div id="failed-list" class="row-list"></div>
-              <div class="empty hidden" id="failed-empty">
-                <p class="empty-title">没有失败文件</p>
-                <p class="empty-sub">抓取异常的推文与媒体会自动归类到这里以便补采</p>
+
+              <div class="toolbar">
+                <div class="chips" role="group" aria-label="按失败原因筛选">
+                  <button class="chip active" data-reason="all" aria-pressed="true" type="button">全部 <b id="f-all">0</b></button>
+                  <button class="chip" data-reason="timeout" aria-pressed="false" type="button">超时 <b id="f-timeout">0</b></button>
+                  <button class="chip" data-reason="network" aria-pressed="false" type="button">网络 <b id="f-network">0</b></button>
+                  <button class="chip" data-reason="forbidden" aria-pressed="false" type="button">权限 <b id="f-forbidden">0</b></button>
+                  <button class="chip" data-reason="exhausted" aria-pressed="false" type="button">不可重试 <b id="f-exhausted">0</b></button>
+                </div>
+                <input class="search" id="failed-search" type="search" placeholder="搜索失败文件" aria-label="搜索失败文件">
+              </div>
+
+              <div class="actions-bar failed-actions-bar">
+                <button class="btn primary btn-sm" id="btn-failed-retry" type="button">
+                  <span id="btn-failed-retry-label">重试全部失败</span>
+                </button>
+                <button class="btn ghost btn-sm" id="btn-failed-retry-selected" type="button" disabled>重试所选</button>
+                <button class="btn ghost btn-sm" id="btn-failed-export" type="button">导出清单</button>
+                <button class="btn danger-ghost btn-sm" id="btn-failed-discard" type="button" disabled>放弃所选</button>
+              </div>
+
+              <div class="table-wrap">
+                <div class="fhead">
+                  <span class="fcell f-check"><input class="m-check" type="checkbox" id="failed-select-all" aria-label="全选失败文件"></span>
+                  <span class="fcell f-file"><button class="sortbtn" id="fsort-file" type="button">失败文件 <span class="arrow" id="fsort-file-arrow"></span></button></span>
+                  <span class="fcell f-reason"><button class="sortbtn" id="fsort-reason" type="button">原因 <span class="arrow" id="fsort-reason-arrow"></span></button></span>
+                  <span class="fcell f-tries"><button class="sortbtn" id="fsort-tries" type="button">已试 <span class="arrow" id="fsort-tries-arrow"></span></button></span>
+                  <span class="fcell f-state">状态</span>
+                  <span class="fcell f-ops">操作</span>
+                </div>
+                <div id="failed-list" class="row-list"></div>
+                <div class="empty hidden" id="failed-empty">
+                  <p class="empty-title">没有失败文件</p>
+                  <p class="empty-sub">抓取异常的推文与媒体会自动归类到这里以便补采</p>
+                </div>
+              </div>
+            </div>
+
+            <div id="failed-cloud-pane" class="hidden">
+              <div class="explain">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+                <span>精确记录上传 Google Drive 失败的文件与原因，已成功的文件仍会自动核对入库，失败文件可单独定向重传</span>
+              </div>
+
+              <div class="toolbar">
+                <div class="chips" role="group" aria-label="按云盘失败原因筛选">
+                  <button class="chip active" data-cloud-reason="all" aria-pressed="true" type="button">全部 <b id="cf-all">0</b></button>
+                  <button class="chip" data-cloud-reason="rate_limit" aria-pressed="false" type="button">限流 <b id="cf-rate_limit">0</b></button>
+                  <button class="chip" data-cloud-reason="network" aria-pressed="false" type="button">网络 <b id="cf-network">0</b></button>
+                  <button class="chip" data-cloud-reason="quota" aria-pressed="false" type="button">空间 <b id="cf-quota">0</b></button>
+                  <button class="chip" data-cloud-reason="auth" aria-pressed="false" type="button">授权 <b id="cf-auth">0</b></button>
+                  <button class="chip" data-cloud-reason="other" aria-pressed="false" type="button">其他 <b id="cf-other">0</b></button>
+                </div>
+                <input class="search" id="cloud-failed-search" type="search" placeholder="搜索失败文件名或报错" aria-label="搜索云盘失败文件">
+              </div>
+
+              <div class="actions-bar failed-actions-bar">
+                <button class="btn primary btn-sm" id="btn-cloud-failed-retry-all" type="button">重试全部失败</button>
+                <button class="btn ghost btn-sm" id="btn-cloud-failed-drawer" type="button">同步详情</button>
+                <button class="btn danger-ghost btn-sm" id="btn-cloud-failed-clear" type="button">清空记录</button>
+              </div>
+
+              <div class="table-wrap">
+                <div id="cloud-failed-list" class="row-list"></div>
+                <div class="empty hidden" id="cloud-failed-empty">
+                  <p class="empty-title">没有云盘上传失败记录</p>
+                  <p class="empty-sub">若同步过程中个别文件遇限流或超时，具体文件名与错误原因会显示在此</p>
+                </div>
               </div>
             </div>
           </div>
@@ -630,11 +702,56 @@
                 <input id="set-cloud-target" type="text" spellcheck="false" placeholder="gdrive:X_Download">
               </div>
 
+              <div class="field">
+                <div class="field-head-inline">
+                  <span class="field-label">上传速率档位</span>
+                  <span class="field-hint mono" id="cloud-profile-hint">3 并发 · 32M 分片 · 8M 缓冲</span>
+                </div>
+                <div class="seg" role="group" aria-label="Google Drive 上传速率档位">
+                  <button class="seg-btn" type="button" data-cloud-profile="conservative" aria-pressed="false">省内存</button>
+                  <button class="seg-btn active" type="button" data-cloud-profile="balanced" aria-pressed="true">均衡</button>
+                  <button class="seg-btn" type="button" data-cloud-profile="fast" aria-pressed="false">高速</button>
+                </div>
+              </div>
+
               <div class="cloud-guide hidden" id="cloud-setup-guide">
                 <p>首次使用需在服务器终端完成一次 Google OAuth 授权：</p>
                 <div class="code-copy-row">
                   <code class="mono" id="cloud-setup-cmd">bash /opt/X_Download/setup_gdrive.sh</code>
                   <button class="btn ghost btn-sm" id="btn-copy-setup-cmd" type="button">复制</button>
+                </div>
+              </div>
+
+              <div class="cloud-tip-banner hidden" id="cloud-clientid-tip">
+                <p id="cloud-clientid-text">当前使用 rclone 共享 Client ID，易受公共限流影响上传速度。建议配置个人免费 Google OAuth Client ID 提速：</p>
+                <div class="code-copy-row">
+                  <code class="mono" id="cloud-upgrade-cmd">bash /opt/X_Download/setup_gdrive.sh --upgrade-client-id</code>
+                  <button class="btn ghost btn-sm" id="btn-copy-upgrade-cmd" type="button">复制</button>
+                </div>
+              </div>
+
+              <div class="cloud-live-box hidden" id="cloud-live-box" aria-live="polite">
+                <div class="clb-head">
+                  <span class="csb-phase" id="cloud-live-phase">上传中</span>
+                  <strong class="clb-title" id="cloud-live-title">0%</strong>
+                  <span class="clb-meta mono" id="cloud-live-meta"></span>
+                </div>
+                <div class="csb-track"><div class="csb-fill" id="cloud-live-fill"></div></div>
+                <div class="clb-sub mono" id="cloud-live-sub"></div>
+                <div class="btnrow">
+                  <button class="btn ghost btn-sm" id="btn-cloud-live-detail" type="button">查看实时明细</button>
+                  <button class="btn danger-ghost btn-sm" id="btn-cloud-live-cancel" type="button">停止同步</button>
+                </div>
+              </div>
+
+              <div class="cloud-fail-box hidden" id="cloud-fail-box">
+                <div class="cfb-head">
+                  <strong id="cloud-fail-title">有 0 个文件上传失败</strong>
+                  <span class="cfb-sub" id="cloud-fail-sub"></span>
+                </div>
+                <div class="btnrow">
+                  <button class="btn ghost btn-sm" id="btn-cloud-fail-detail" type="button">查看失败明细</button>
+                  <button class="btn primary btn-sm" id="btn-cloud-fail-retry" type="button">一键重传失败</button>
                 </div>
               </div>
 
