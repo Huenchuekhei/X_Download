@@ -29,6 +29,7 @@ Cookie 配置方式 (三选一):
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import json
 import mimetypes
@@ -938,21 +939,79 @@ def generate_thumbnail(
 def ensure_thumbs_for_paths(
     paths: list[Path],
     username: str | None = None,
+    *,
+    max_workers: int | None = None,
+    progress_cb=None,
 ) -> int:
     """Ensure local micro-thumbnails exist for matching local media files."""
     if not paths:
         return 0
+    pending: list[tuple[Path, str]] = []
     ready = 0
     for path in paths:
-        parsed = parse_media_name(Path(path).name, username)
+        p = Path(path)
+        parsed = parse_media_name(p.name, username)
         if parsed is None:
             continue
         key = archive_entry(parsed["tweet"], parsed["num"])
-        try:
-            if generate_thumbnail(path, key) is not None:
-                ready += 1
-        except Exception:
+        if thumb_path_for_key(key) is not None:
+            ready += 1
             continue
+        pending.append((p, key))
+
+    total_pending = len(pending)
+    if total_pending == 0:
+        return ready
+
+    if progress_cb is not None:
+        try:
+            progress_cb(0, total_pending, "")
+        except Exception:
+            pass
+
+    cpu_hint = os.cpu_count() or 2
+    workers = max(
+        1,
+        min(
+            3,
+            max_workers if max_workers is not None else cpu_hint,
+            total_pending,
+        ),
+    )
+
+    def _safe_cb(done_count: int, filename: str) -> None:
+        if progress_cb is None:
+            return
+        try:
+            progress_cb(done_count, total_pending, filename)
+        except Exception:
+            pass
+
+    if workers == 1:
+        for idx, (p, key) in enumerate(pending, start=1):
+            try:
+                if generate_thumbnail(p, key) is not None:
+                    ready += 1
+            except Exception:
+                pass
+            _safe_cb(idx, p.name)
+        return ready
+
+    done_count = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(generate_thumbnail, p, key): p
+            for p, key in pending
+        }
+        for fut in concurrent.futures.as_completed(future_map):
+            p = future_map[fut]
+            done_count += 1
+            try:
+                if fut.result() is not None:
+                    ready += 1
+            except Exception:
+                pass
+            _safe_cb(done_count, p.name)
     return ready
 
 
