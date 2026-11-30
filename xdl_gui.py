@@ -26,7 +26,7 @@ import urllib.error
 import urllib.request
 import webbrowser
 import zipfile
-from datetime import datetime
+from datetime import date, datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -67,6 +67,8 @@ FILE_RE = re.compile(
     r"(?:[ T]\d{2}[:_-]\d{2}[:_-]\d{2})?_(\d{15,20})_(\d+)\.([A-Za-z0-9]+)"
 )
 USER_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+MEDIA_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,120}$")
+VIRTUAL_IFACE_PREFIXES = ("docker", "veth", "br-", "virbr", "cni", "flannel", "tailscale", "wg")
 REASON_LABELS = {
     "timeout": "连接超时",
     "network": "网络中断",
@@ -95,6 +97,127 @@ SHORTCUT_X_HOSTS = {
 
 def clean_line(line: str) -> str:
     return ANSI_RE.sub("", line).replace("\r", "").strip()
+
+
+def _parse_range_header(range_header: str | None, size: int) -> tuple[str, int, int]:
+    """Parse an HTTP Range header for a resource of `size` bytes.
+
+    Returns ("none" | "partial" | "invalid", start, end).
+    """
+    if not range_header or size <= 0:
+        return ("none", 0, max(0, size - 1))
+    match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+    if not match:
+        return ("none", 0, size - 1)
+    raw_start, raw_end = match.group(1), match.group(2)
+    if raw_start == "" and raw_end == "":
+        return ("invalid", 0, 0)
+    if raw_start == "":
+        suffix_len = int(raw_end)
+        if suffix_len <= 0:
+            return ("invalid", 0, 0)
+        start = max(0, size - suffix_len)
+        end = size - 1
+    else:
+        start = int(raw_start)
+        end = min(size - 1, int(raw_end)) if raw_end else size - 1
+    if start > end or start >= size:
+        return ("invalid", 0, 0)
+    return ("partial", start, end)
+
+
+def _upgrade_drive_thumb_url(url: str | None) -> str:
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    return re.sub(r"=s\d+(?=$|-)", "=s480", text)
+
+
+def _extract_drive_folder_id(url: str | None) -> str:
+    text = str(url or "")
+    if "/folders/" not in text:
+        return ""
+    fid = text.split("/folders/", 1)[1].split("?", 1)[0].strip("/")
+    if fid and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", fid):
+        return fid
+    return ""
+
+
+def _escape_drive_query(value: str) -> str:
+    return str(value).replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _coerce_json_response(resp) -> dict | list | None:
+    if resp is None:
+        return None
+    if isinstance(resp, (dict, list)):
+        return resp
+    if isinstance(resp, (bytes, str)):
+        text = resp.decode("utf-8", errors="replace") if isinstance(resp, bytes) else resp
+        return json.loads(text) if text.strip() else {}
+    if hasattr(resp, "read"):
+        with resp:
+            raw = resp.read()
+        if not raw:
+            return {}
+        return json.loads(raw.decode("utf-8"))
+    return None
+
+
+def _current_traffic_period(reset_day: int, now: datetime | None = None) -> tuple[str, str]:
+    """Return (period_start_YYYY_MM_DD, next_reset_YYYY_MM_DD) for billing reset_day (1..28)."""
+    r_day = max(1, min(28, int(reset_day or 1)))
+    today = (now or datetime.now()).date()
+    if today.day >= r_day:
+        period_start = today.replace(day=r_day)
+        if today.month == 12:
+            next_reset = date(today.year + 1, 1, r_day)
+        else:
+            next_reset = date(today.year, today.month + 1, r_day)
+    else:
+        next_reset = today.replace(day=r_day)
+        if today.month == 1:
+            period_start = date(today.year - 1, 12, r_day)
+        else:
+            period_start = date(today.year, today.month - 1, r_day)
+    return (period_start.strftime("%Y-%m-%d"), next_reset.strftime("%Y-%m-%d"))
+
+
+def _parse_proc_net_dev_text(text: str) -> tuple[int, int, str] | None:
+    """Parse /proc/net/dev contents, summing non-virtual NIC rx/tx bytes."""
+    total_rx = 0
+    total_tx = 0
+    ifaces: list[str] = []
+    for line in str(text or "").splitlines():
+        if ":" not in line:
+            continue
+        iface_raw, rest = line.split(":", 1)
+        iface = iface_raw.strip()
+        if not iface or iface == "lo" or iface.startswith(VIRTUAL_IFACE_PREFIXES):
+            continue
+        fields = rest.split()
+        if len(fields) < 9:
+            continue
+        try:
+            rx = int(fields[0])
+            tx = int(fields[8])
+        except ValueError:
+            continue
+        total_rx += max(0, rx)
+        total_tx += max(0, tx)
+        ifaces.append(iface)
+    if not ifaces:
+        return None
+    return (total_rx, total_tx, ",".join(ifaces))
+
+
+def _read_linux_proc_net_dev(proc_path: Path = Path("/proc/net/dev")) -> tuple[int, int, str] | None:
+    try:
+        if not proc_path.is_file():
+            return None
+        return _parse_proc_net_dev_text(proc_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
 
 
 def human_size(num_bytes: int) -> str:
@@ -576,6 +699,9 @@ class AppState:
         self.cloud_folder_url: str = ""
         self.cloud_folder_target: str = ""
         self.cloud_user_folders: dict[str, str] = {}
+        self.cloud_quota: dict | None = None
+        self.traffic_state: dict = self._default_traffic_state()
+        self._traffic_sampled_mono: float = 0.0
         self.idle_timeout = max(0, int(idle_timeout))
         self.last_activity = time.monotonic()
         self.stop = threading.Event()
@@ -631,6 +757,9 @@ class AppState:
             "cloudSyncEnabled": False,
             "cloudSyncDeleteLocal": True,
             "cloudSyncTarget": "gdrive:X_Download",
+            "trafficQuotaGb": 1024.0,
+            "trafficDirection": "outbound",
+            "trafficResetDay": 1,
         }
 
     def _sanitize_settings_locked(self) -> None:
@@ -657,10 +786,48 @@ class AppState:
         s["cloudSyncEnabled"] = bool(s.get("cloudSyncEnabled", False))
         s["cloudSyncDeleteLocal"] = bool(s.get("cloudSyncDeleteLocal", True))
         s["cloudSyncTarget"] = sanitize_cloud_target(s.get("cloudSyncTarget"))
+        try:
+            q_gb = float(s.get("trafficQuotaGb") if s.get("trafficQuotaGb") is not None else 1024.0)
+            if q_gb != q_gb:
+                q_gb = 1024.0
+        except (TypeError, ValueError):
+            q_gb = 1024.0
+        s["trafficQuotaGb"] = round(max(1.0, min(100000.0, q_gb)), 2)
+        t_dir = str(s.get("trafficDirection") or "outbound").strip().lower()
+        s["trafficDirection"] = "total" if t_dir == "total" else "outbound"
+        try:
+            r_day = int(s.get("trafficResetDay") or 1)
+        except (TypeError, ValueError):
+            r_day = 1
+        s["trafficResetDay"] = max(1, min(28, r_day))
         if self.cloud_mode:
             s["output"] = str(Path(xdl.DEFAULT_OUTPUT_DIR).resolve())
             s["cookies"] = str((xdl.XDL_HOME / "cookies.txt").resolve())
             s["cookiesSource"] = "file"
+
+    @staticmethod
+    def _current_traffic_period(reset_day: int, now: datetime | None = None) -> tuple[str, str]:
+        return _current_traffic_period(reset_day, now=now)
+
+    @staticmethod
+    def _read_linux_proc_net_dev() -> tuple[int, int, str] | None:
+        return _read_linux_proc_net_dev()
+
+    def _default_traffic_state(self) -> dict:
+        reset_day = int((getattr(self, "settings", None) or {}).get("trafficResetDay") or 1)
+        period_start, _ = self._current_traffic_period(reset_day)
+        return {
+            "periodKey": period_start,
+            "txAccumBytes": 0,
+            "rxAccumBytes": 0,
+            "offsetBytes": 0,
+            "appStreamBytes": 0,
+            "lastProcTx": 0,
+            "lastProcRx": 0,
+            "iface": "",
+            "source": "",
+            "updatedAt": "",
+        }
 
     def load(self) -> None:
         if not self.state_file.exists():
@@ -695,6 +862,28 @@ class AppState:
                 for k, v in data["cloudUserFolders"].items()
                 if k and v
             }
+        if isinstance(data.get("cloudQuota"), dict):
+            self.cloud_quota = dict(data["cloudQuota"])
+        if isinstance(data.get("traffic"), dict):
+            raw_t = data["traffic"]
+            base_t = self._default_traffic_state()
+            for int_k in (
+                "txAccumBytes",
+                "rxAccumBytes",
+                "offsetBytes",
+                "appStreamBytes",
+                "lastProcTx",
+                "lastProcRx",
+            ):
+                if int_k in raw_t:
+                    try:
+                        base_t[int_k] = int(raw_t[int_k] or 0)
+                    except (TypeError, ValueError):
+                        pass
+            for str_k in ("periodKey", "iface", "source", "updatedAt"):
+                if isinstance(raw_t.get(str_k), str) and raw_t.get(str_k):
+                    base_t[str_k] = raw_t[str_k].strip()
+            self.traffic_state = base_t
         for item in self.queue:
             if item.get("status") in {"active", "waiting"}:
                 item["status"] = "paused"
@@ -906,11 +1095,13 @@ class AppState:
                 "targetConfigured": target_remote in rc["remotes"],
                 "folderUrl": self.cloud_folder_url,
                 "userFolders": dict(self.cloud_user_folders),
+                "quota": dict(self.cloud_quota) if isinstance(self.cloud_quota, dict) else None,
                 "verifiedCount": int(cloud_stats.get("files") or 0),
                 "verifiedBytes": int(cloud_stats.get("bytes") or 0),
                 "syncing": self.cloud_syncing,
                 "lastSync": dict(self.cloud_last_sync),
             },
+            "traffic": self.sample_traffic(force=False),
             "thumbs": {
                 **thumbs_info,
                 "backfilling": self.thumb_backfilling,
@@ -1080,10 +1271,29 @@ class AppState:
         self.save()
 
     def _saver_loop(self) -> None:
+        last_traffic_poll = 0.0
         while not self.stop.is_set():
-            if self.dirty.wait(0.5):
+            woke = self.dirty.wait(5.0)
+            if woke:
                 self.dirty.clear()
+                self.sample_traffic()
                 self.save()
+                last_traffic_poll = time.monotonic()
+            elif time.monotonic() - last_traffic_poll >= 5.0:
+                with self.lock:
+                    prev_tx = int(self.traffic_state.get("txAccumBytes") or 0)
+                    prev_rx = int(self.traffic_state.get("rxAccumBytes") or 0)
+                    prev_period = self.traffic_state.get("periodKey")
+                self.sample_traffic()
+                last_traffic_poll = time.monotonic()
+                with self.lock:
+                    changed = (
+                        int(self.traffic_state.get("txAccumBytes") or 0) != prev_tx
+                        or int(self.traffic_state.get("rxAccumBytes") or 0) != prev_rx
+                        or self.traffic_state.get("periodKey") != prev_period
+                    )
+                if changed:
+                    self.save()
 
     def save(self) -> None:
         with self.lock:
@@ -1106,6 +1316,8 @@ class AppState:
                 "cloudFolderUrl": self.cloud_folder_url,
                 "cloudFolderTarget": self.cloud_folder_target,
                 "cloudUserFolders": dict(self.cloud_user_folders),
+                "cloudQuota": dict(self.cloud_quota) if isinstance(self.cloud_quota, dict) else None,
+                "traffic": dict(self.traffic_state),
             }
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1117,6 +1329,149 @@ class AppState:
             os.replace(tmp, self.state_file)
         except OSError:
             pass
+
+    def _compute_traffic_raw_locked(self) -> int:
+        ts = self.traffic_state
+        source = ts.get("source") or "app_stream"
+        direction = self.settings.get("trafficDirection") or "outbound"
+        if source == "proc_net_dev":
+            tx_bytes = int(ts.get("txAccumBytes") or 0)
+            rx_bytes = int(ts.get("rxAccumBytes") or 0)
+            return tx_bytes if direction == "outbound" else (tx_bytes + rx_bytes)
+        return int(ts.get("appStreamBytes") or 0)
+
+    def sample_traffic(self, force: bool = False, now: datetime | None = None) -> dict:
+        with self.lock:
+            quota_gb = float(self.settings.get("trafficQuotaGb") or 1024.0)
+            direction = str(self.settings.get("trafficDirection") or "outbound")
+            reset_day = int(self.settings.get("trafficResetDay") or 1)
+            period_start, next_reset = self._current_traffic_period(reset_day, now=now)
+            ts = self.traffic_state
+            need_rollover = ts.get("periodKey") != period_start
+            due = (
+                force
+                or need_rollover
+                or not ts.get("source")
+                or (time.monotonic() - self._traffic_sampled_mono >= 5.0)
+            )
+            if due:
+                proc = self._read_linux_proc_net_dev()
+                self._traffic_sampled_mono = time.monotonic()
+                if need_rollover:
+                    ts["periodKey"] = period_start
+                    ts["txAccumBytes"] = 0
+                    ts["rxAccumBytes"] = 0
+                    ts["offsetBytes"] = 0
+                    ts["appStreamBytes"] = 0
+                    if proc is not None:
+                        cur_rx, cur_tx, ifaces = proc
+                        ts["lastProcRx"] = cur_rx
+                        ts["lastProcTx"] = cur_tx
+                        ts["iface"] = ifaces
+                        ts["source"] = "proc_net_dev"
+                    else:
+                        ts["lastProcRx"] = 0
+                        ts["lastProcTx"] = 0
+                        ts["iface"] = ""
+                        ts["source"] = "app_stream"
+                elif proc is not None:
+                    cur_rx, cur_tx, ifaces = proc
+                    if ts.get("source") != "proc_net_dev":
+                        ts["lastProcRx"] = cur_rx
+                        ts["lastProcTx"] = cur_tx
+                        ts["iface"] = ifaces
+                        ts["source"] = "proc_net_dev"
+                    else:
+                        last_tx = int(ts.get("lastProcTx") or 0)
+                        last_rx = int(ts.get("lastProcRx") or 0)
+                        delta_tx = (cur_tx - last_tx) if cur_tx >= last_tx else cur_tx
+                        delta_rx = (cur_rx - last_rx) if cur_rx >= last_rx else cur_rx
+                        ts["txAccumBytes"] = int(ts.get("txAccumBytes") or 0) + max(0, delta_tx)
+                        ts["rxAccumBytes"] = int(ts.get("rxAccumBytes") or 0) + max(0, delta_rx)
+                        ts["lastProcTx"] = cur_tx
+                        ts["lastProcRx"] = cur_rx
+                        ts["iface"] = ifaces
+                elif not ts.get("source"):
+                    ts["source"] = "app_stream"
+                ts["updatedAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
+
+            source = ts.get("source") or "app_stream"
+            tx_bytes = int(ts.get("txAccumBytes") or 0)
+            rx_bytes = int(ts.get("rxAccumBytes") or 0)
+            app_stream_bytes = int(ts.get("appStreamBytes") or 0)
+            offset_bytes = int(ts.get("offsetBytes") or 0)
+            raw = self._compute_traffic_raw_locked()
+            used_bytes = max(0, raw + offset_bytes)
+            quota_bytes = int(round(quota_gb * (1024 ** 3)))
+            percent = (
+                round(min(999.9, used_bytes * 100.0 / quota_bytes), 1)
+                if quota_bytes > 0
+                else 0.0
+            )
+            return {
+                "usedBytes": used_bytes,
+                "quotaBytes": quota_bytes,
+                "quotaGb": quota_gb,
+                "percent": percent,
+                "direction": direction,
+                "resetDay": reset_day,
+                "periodStart": period_start,
+                "nextReset": next_reset,
+                "source": source,
+                "iface": ts.get("iface") or "",
+                "txBytes": tx_bytes,
+                "rxBytes": rx_bytes,
+                "appStreamBytes": app_stream_bytes,
+                "offsetBytes": offset_bytes,
+                "updatedAt": ts.get("updatedAt") or "",
+            }
+
+    def record_stream_bytes(self, nbytes: int) -> None:
+        if not nbytes or int(nbytes) <= 0:
+            return
+        with self.lock:
+            self.traffic_state["appStreamBytes"] = int(self.traffic_state.get("appStreamBytes") or 0) + int(nbytes)
+            self.traffic_state["updatedAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            self.mark_dirty()
+
+    def configure_traffic(self, payload: dict) -> dict:
+        with self.lock:
+            if "quotaGb" in payload and payload["quotaGb"] not in {None, ""}:
+                self.settings["trafficQuotaGb"] = payload["quotaGb"]
+            if "direction" in payload and payload["direction"] not in {None, ""}:
+                self.settings["trafficDirection"] = payload["direction"]
+            if "resetDay" in payload and payload["resetDay"] not in {None, ""}:
+                self.settings["trafficResetDay"] = payload["resetDay"]
+            self._sanitize_settings_locked()
+
+            if payload.get("resetCycle"):
+                ts = self.traffic_state
+                ts["txAccumBytes"] = 0
+                ts["rxAccumBytes"] = 0
+                ts["offsetBytes"] = 0
+                ts["appStreamBytes"] = 0
+                proc = self._read_linux_proc_net_dev()
+                if proc is not None:
+                    ts["lastProcRx"], ts["lastProcTx"], ts["iface"] = proc
+                    ts["source"] = "proc_net_dev"
+                else:
+                    ts["lastProcRx"] = 0
+                    ts["lastProcTx"] = 0
+                    ts["iface"] = ""
+                    ts["source"] = "app_stream"
+                self._traffic_sampled_mono = time.monotonic()
+
+            traffic = self.sample_traffic(force=True)
+            cal_raw = payload.get("calibratedUsedGb")
+            if cal_raw is not None and str(cal_raw).strip() != "":
+                cal_gb = float(cal_raw)
+                if cal_gb != cal_gb or cal_gb < 0:
+                    raise ValueError("已用流量校准值不能为负数")
+                raw = self._compute_traffic_raw_locked()
+                self.traffic_state["offsetBytes"] = int(round(cal_gb * (1024 ** 3))) - raw
+                traffic = self.sample_traffic(force=False)
+            self.mark_dirty()
+            return traffic
 
     # ---------- queue ----------
 
@@ -2666,7 +3021,10 @@ class AppState:
                     "total": data.get("total"),
                     "used": data.get("used"),
                     "free": data.get("free"),
+                    "updatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
                 }
+                with self.lock:
+                    self.cloud_quota = dict(quota)
             else:
                 lsd = subprocess.run(
                     [rclone_bin, "lsd", f"{remote_name}:", "--config", str(RCLONE_CONFIG_FILE), "--max-depth", "1"],
@@ -2757,6 +3115,321 @@ class AppState:
         except Exception:
             return ""
 
+    def _drive_api_request(
+        self,
+        remote_name: str,
+        rclone_bin: str,
+        url: str,
+        *,
+        method: str = "GET",
+        json_body: dict | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: int = 30,
+        raw: bool = False,
+    ):
+        token = self._read_gdrive_access_token(remote_name, rclone_bin, force_refresh=False)
+        if not token:
+            raise RuntimeError(f"Google Drive 远端 '{remote_name}' 缺少有效访问令牌")
+
+        for attempt in range(2):
+            req_headers = dict(headers or {})
+            req_headers["Authorization"] = f"Bearer {token}"
+            data_bytes = None
+            if json_body is not None:
+                data_bytes = json.dumps(json_body).encode("utf-8")
+                req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
+            req = urllib.request.Request(
+                url,
+                data=data_bytes,
+                headers=req_headers,
+                method=method.upper(),
+            )
+            try:
+                resp = urllib.request.urlopen(req, timeout=timeout)
+                if raw:
+                    return resp
+                with resp:
+                    raw_bytes = resp.read()
+                    ctype = str(
+                        (resp.headers.get("Content-Type") if resp.headers else "") or ""
+                    ).lower()
+                if not raw_bytes:
+                    return {}
+                if "application/json" in ctype or raw_bytes.lstrip()[:1] in (b"{", b"["):
+                    return json.loads(raw_bytes.decode("utf-8"))
+                return raw_bytes
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401 and attempt == 0:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                    refreshed = self._read_gdrive_access_token(
+                        remote_name, rclone_bin, force_refresh=True
+                    )
+                    if refreshed:
+                        token = refreshed
+                        continue
+                raise
+
+    def _fetch_drive_quota(self, remote_name: str, rclone_bin: str) -> dict | None:
+        url = "https://www.googleapis.com/drive/v3/about?fields=storageQuota"
+        try:
+            resp = self._drive_api_request(remote_name, rclone_bin, url, timeout=20)
+            data = _coerce_json_response(resp)
+        except Exception:
+            return None
+        sq = data.get("storageQuota") if isinstance(data, dict) else None
+        if not isinstance(sq, dict):
+            return None
+
+        def _opt_int(val) -> int | None:
+            text = str(val if val is not None else "").strip()
+            return int(text) if text.isdigit() else None
+
+        limit_val = _opt_int(sq.get("limit"))
+        used_val = _opt_int(sq.get("usage")) or 0
+        used_in_drive = _opt_int(sq.get("usageInDrive"))
+        used_in_trash = _opt_int(sq.get("usageInDriveTrash"))
+        free_val = max(0, limit_val - used_val) if limit_val is not None else None
+        quota = {
+            "total": limit_val,
+            "used": used_val,
+            "free": free_val,
+            "usedInDrive": used_in_drive if used_in_drive is not None else used_val,
+            "usedInTrash": used_in_trash if used_in_trash is not None else 0,
+            "updatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        with self.lock:
+            self.cloud_quota = dict(quota)
+        self.mark_dirty()
+        return dict(quota)
+
+    def _is_gdrive_remote(self, remote_name: str) -> bool:
+        if not RCLONE_CONFIG_FILE.is_file():
+            return False
+        cfg = configparser.ConfigParser(interpolation=None)
+        try:
+            cfg.read(str(RCLONE_CONFIG_FILE), encoding="utf-8")
+        except Exception:
+            return False
+        if not cfg.has_section(remote_name):
+            return False
+        return cfg.get(remote_name, "type", fallback="").strip().lower() == "drive"
+
+    def _resolve_drive_root_folder_id(
+        self, remote_name: str, rclone_bin: str, target: str
+    ) -> str:
+        clean_path = target.split(":", 1)[1].strip("/") if ":" in target else ""
+        if not clean_path:
+            with self.lock:
+                self.cloud_folder_url = "https://drive.google.com/drive/my-drive"
+                self.cloud_folder_target = target
+            return "root"
+
+        with self.lock:
+            if self.cloud_folder_url and self.cloud_folder_target == target:
+                cached_id = _extract_drive_folder_id(self.cloud_folder_url)
+                if cached_id:
+                    return cached_id
+
+        cur_id = "root"
+        walked_ok = True
+        for seg in clean_path.split("/"):
+            if not seg:
+                continue
+            q = (
+                f"'{_escape_drive_query(cur_id)}' in parents and "
+                f"name = '{_escape_drive_query(seg)}' and "
+                "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+            )
+            url = "https://www.googleapis.com/drive/v3/files?" + urlencode({
+                "q": q,
+                "pageSize": "10",
+                "fields": "files(id,name)",
+            })
+            data = _coerce_json_response(
+                self._drive_api_request(remote_name, rclone_bin, url, timeout=25)
+            )
+            files = data.get("files") if isinstance(data, dict) else None
+            if not isinstance(files, list) or not files or not files[0].get("id"):
+                walked_ok = False
+                break
+            cur_id = str(files[0]["id"]).strip()
+
+        if walked_ok and cur_id and cur_id != "root":
+            with self.lock:
+                self.cloud_folder_url = f"https://drive.google.com/drive/folders/{cur_id}"
+                self.cloud_folder_target = target
+            return cur_id
+
+        if rclone_bin:
+            resolved_url = self._resolve_root_folder_url(rclone_bin, target, force=False)
+            fid = _extract_drive_folder_id(resolved_url)
+            if fid:
+                return fid
+        return ""
+
+    def _reconcile_cloud_index_drive(
+        self,
+        remote_name: str,
+        rclone_bin: str,
+        target: str,
+        output_root: Path,
+        user: str | None = None,
+    ) -> tuple[list[dict], int]:
+        root_id = self._resolve_drive_root_folder_id(remote_name, rclone_bin, target)
+        if not root_id:
+            raise RuntimeError(f"无法定位 Google Drive 目录: {target}")
+
+        def _list_folder(folder_id: str, extra_filter: str, fields: str) -> list[dict]:
+            items: list[dict] = []
+            page_token = ""
+            while True:
+                params = {
+                    "q": f"'{_escape_drive_query(folder_id)}' in parents and {extra_filter} and trashed = false",
+                    "pageSize": "1000",
+                    "fields": fields,
+                }
+                if page_token:
+                    params["pageToken"] = page_token
+                url = "https://www.googleapis.com/drive/v3/files?" + urlencode(params)
+                data = _coerce_json_response(
+                    self._drive_api_request(remote_name, rclone_bin, url, timeout=30)
+                )
+                if not isinstance(data, dict):
+                    break
+                for row in data.get("files") or []:
+                    if isinstance(row, dict):
+                        items.append(row)
+                page_token = str(data.get("nextPageToken") or "").strip()
+                if not page_token:
+                    break
+            return items
+
+        file_fields = (
+            "nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,"
+            "parents,webViewLink,thumbnailLink,videoMediaMetadata)"
+        )
+        found_user_folders: dict[str, str] = {}
+        user_folders: list[tuple[str, str]] = []
+
+        subfolders = _list_folder(
+            root_id,
+            "mimeType = 'application/vnd.google-apps.folder'",
+            "nextPageToken,files(id,name)",
+        )
+        for folder in subfolders:
+            fname = str(folder.get("name") or "").strip()
+            fid = str(folder.get("id") or "").strip()
+            if fname and fid and USER_RE.fullmatch(fname):
+                found_user_folders[fname.lower()] = f"https://drive.google.com/drive/folders/{fid}"
+                if not user or fname.lower() == user.lower():
+                    user_folders.append((fname, fid))
+
+        entries: list[dict] = []
+
+        def _append_drive_item(item: dict, item_user: str, parent_fid: str, is_root_flat: bool) -> None:
+            file_id = str(item.get("id") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not file_id or not name:
+                return
+            mime_type = str(item.get("mimeType") or "").strip()
+            try:
+                size_val = int(item.get("size") or 0)
+            except (TypeError, ValueError):
+                size_val = 0
+            cloud_created_at = self._parse_rclone_modtime(item.get("createdTime"))
+            cloud_modified_at = self._parse_rclone_modtime(item.get("modifiedTime"))
+            downloaded_at = cloud_created_at or cloud_modified_at
+            vmeta = (
+                item.get("videoMediaMetadata")
+                if isinstance(item.get("videoMediaMetadata"), dict)
+                else {}
+            )
+            try:
+                duration_ms = int(vmeta.get("durationMillis") or 0)
+            except (TypeError, ValueError):
+                duration_ms = 0
+            parents = item.get("parents") if isinstance(item.get("parents"), list) else []
+            cloud_folder_id = str(parents[0] if parents else parent_fid or "").strip()
+            cloud_thumb_url = str(item.get("thumbnailLink") or "").strip()
+            cloud_url = str(item.get("webViewLink") or "").strip() or (
+                f"https://drive.google.com/file/d/{file_id}/view"
+            )
+            local_path = (
+                str(output_root / item_user / name)
+                if item_user
+                else str(output_root / name)
+            )
+            local_exists = (
+                (bool(item_user) and (output_root / item_user / name).is_file())
+                or (output_root / name).is_file()
+            )
+            cloud_remote = (
+                f"{target.rstrip('/')}/{name}"
+                if is_root_flat or not item_user
+                else f"{target.rstrip('/')}/{item_user}/{name}"
+            )
+            entries.append({
+                "username": item_user,
+                "filename": name,
+                "cloudFileId": file_id,
+                "cloudUrl": cloud_url,
+                "cloudRemote": cloud_remote,
+                "localDeleted": not local_exists,
+                "size": size_val,
+                "downloadedAt": downloaded_at,
+                "cloudCreatedAt": cloud_created_at,
+                "cloudModifiedAt": cloud_modified_at,
+                "durationMs": duration_ms,
+                "mimeType": mime_type,
+                "cloudFolderId": cloud_folder_id,
+                "cloudThumbUrl": cloud_thumb_url,
+                "localPath": local_path,
+            })
+
+        for uname, fid in user_folders:
+            folder_files = _list_folder(
+                fid,
+                "mimeType != 'application/vnd.google-apps.folder'",
+                file_fields,
+            )
+            for item in folder_files:
+                _append_drive_item(item, uname, fid, is_root_flat=False)
+
+        # Direct files in root folder (flat layout)
+        root_files = _list_folder(
+            root_id,
+            "mimeType != 'application/vnd.google-apps.folder'",
+            file_fields,
+        )
+        for item in root_files:
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            item_user = ""
+            parsed_name = xdl.parse_media_name(name)
+            if parsed_name:
+                item_user = parsed_name["user"]
+            elif user and name.lower().startswith(f"{user.lower()}_"):
+                item_user = user
+            if user and item_user.lower() != user.lower():
+                continue
+            _append_drive_item(item, item_user, root_id, is_root_flat=True)
+
+        if found_user_folders:
+            with self.lock:
+                if user:
+                    if user.lower() in found_user_folders:
+                        self.cloud_user_folders[user.lower()] = found_user_folders[user.lower()]
+                else:
+                    self.cloud_user_folders.update(found_user_folders)
+
+        self._fetch_drive_quota(remote_name, rclone_bin)
+        updated = xdl.mark_media_cloud_synced(entries) if entries else 0
+        return entries, updated
+
     def _reconcile_cloud_index(
         self,
         rclone_bin: str,
@@ -2766,8 +3439,35 @@ class AppState:
         remote_dest: str | None = None,
     ) -> tuple[list[dict], int]:
         scan_target = remote_dest or target
+        remote_name = scan_target.split(":", 1)[0]
+
+        is_drive = self._is_gdrive_remote(remote_name)
+        if not is_drive and not RCLONE_CONFIG_FILE.is_file():
+            # Allow mocked token tests without an on-disk rclone.conf
+            is_drive = bool(self._read_gdrive_access_token(remote_name, rclone_bin, force_refresh=False))
+
+        if is_drive:
+            token = self._read_gdrive_access_token(remote_name, rclone_bin, force_refresh=False)
+            if token:
+                try:
+                    return self._reconcile_cloud_index_drive(
+                        remote_name,
+                        rclone_bin,
+                        target,
+                        output_root,
+                        user=user,
+                    )
+                except Exception as exc:
+                    self.add_log(
+                        "warn",
+                        f"[cloud-sync] Drive API v3 核对失败，回退至 rclone lsjson: {exc}",
+                        user=user,
+                    )
+
         entries: list[dict] = []
         found_user_folders: dict[str, str] = {}
+        if not rclone_bin:
+            return entries, 0
         lsjson = subprocess.run(
             [
                 rclone_bin, "lsjson",
@@ -2833,6 +3533,89 @@ class AppState:
                 self.cloud_user_folders.update(found_user_folders)
         updated = xdl.mark_media_cloud_synced(entries) if entries else 0
         return entries, updated
+
+    def refresh_cloud_index(
+        self,
+        user: str | None = None,
+        *,
+        _lock_held: bool = False,
+    ) -> dict:
+        if not _lock_held:
+            if not self.cloud_sync_lock.acquire(blocking=False):
+                return {"ok": False, "busy": True, "error": "云盘同步正在进行中，请稍候"}
+
+        self.cloud_syncing = True
+        self.mark_dirty()
+        try:
+            with self.lock:
+                target = sanitize_cloud_target(self.settings.get("cloudSyncTarget"))
+                flat = self.settings.get("layout") == "flat"
+                output_root = Path(self.settings["output"]).resolve()
+
+            remote_name = target.split(":", 1)[0]
+            rclone_bin = shutil.which("rclone") or ""
+            rc = self.probe_rclone(force=True)
+            has_token = bool(self._read_gdrive_access_token(remote_name, rclone_bin, force_refresh=False))
+            if remote_name not in rc.get("remotes", []) and not has_token:
+                err = f"Google Drive 远端 '{remote_name}' 尚未授权"
+                with self.lock:
+                    self.cloud_last_sync = {
+                        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "status": "unconfigured",
+                        "summary": err,
+                        "files": 0,
+                        "error": err,
+                    }
+                self.add_log("warn", f"[cloud-sync] {err}", user=user)
+                return {"ok": False, "unconfigured": True, "error": err}
+
+            remote_dest = f"{target.rstrip('/')}/{user}" if (user and not flat) else None
+            entries, updated = self._reconcile_cloud_index(
+                rclone_bin, target, output_root, user=user, remote_dest=remote_dest
+            )
+            quota = self._fetch_drive_quota(remote_name, rclone_bin) if self.cloud_quota is None else self.cloud_quota
+            summary = xdl.media_summary()
+            with self.lock:
+                self.store_summary.update({
+                    "media": summary["media"],
+                    "tweets": summary["tweets"],
+                    "bytes": summary["bytes"],
+                    "users": max(self.store_summary.get("users", 0), len(self.cloud_user_folders)),
+                })
+                self._refresh_item_counts_locked()
+                self.cloud_last_sync = {
+                    "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "status": "ok",
+                    "summary": f"已刷新云盘索引 · 核对 {len(entries)} 个文件（更新 {updated} 条档案）",
+                    "files": len(entries),
+                    "updated": updated,
+                    "error": None,
+                }
+                self.add_log("ok", f"[cloud-sync] {self.cloud_last_sync['summary']}", user=user)
+                self.mark_dirty()
+            return {
+                "ok": True,
+                "files": len(entries),
+                "updated": updated,
+                "quota": quota,
+                "folderUrl": self.cloud_folder_url,
+            }
+        except Exception as exc:
+            err = str(exc)
+            with self.lock:
+                self.cloud_last_sync = {
+                    "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "status": "error",
+                    "summary": f"刷新云盘失败：{err}",
+                    "files": 0,
+                    "error": err,
+                }
+            self.add_log("error", f"[cloud-sync] 刷新云盘失败：{err}", user=user)
+            return {"ok": False, "error": err}
+        finally:
+            self.cloud_syncing = False
+            self.mark_dirty()
+            self.cloud_sync_lock.release()
 
     def sync_to_cloud(self, user: str | None = None, trigger: str = "auto") -> dict:
         if trigger == "manual":
@@ -3628,23 +4411,51 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _resolve_media_remote(self, row: dict | None) -> str:
+        if row and row.get("cloudRemote"):
+            remote_val = str(row["cloudRemote"]).strip()
+            if ":" in remote_val:
+                return remote_val.split(":", 1)[0].strip()
+        target = sanitize_cloud_target(self.app.settings.get("cloudSyncTarget"))
+        return target.split(":", 1)[0]
+
     def _serve_media_file(self, query: dict) -> None:
-        user = unquote((query.get("user") or [""])[0]).lstrip("@")
-        filename = unquote((query.get("filename") or [""])[0])
+        key = unquote((query.get("key") or [""])[0]).strip()
+        user = unquote((query.get("user") or [""])[0]).strip().lstrip("@")
+        filename = unquote((query.get("filename") or [""])[0]).strip()
         download = (query.get("download") or ["0"])[0] == "1"
 
-        if not user or not USER_RE.fullmatch(user):
+        if key and not MEDIA_KEY_RE.fullmatch(key):
+            self._json({"ok": False, "error": "无效的媒体索引"}, 400)
+            return
+        if user and not USER_RE.fullmatch(user):
             self._json({"ok": False, "error": "无效的用户名"}, 400)
             return
-        if not filename or filename != Path(filename).name or ".." in filename:
+        if filename and (filename != Path(filename).name or ".." in filename):
             self._json({"ok": False, "error": "无效的文件名"}, 400)
             return
+        if not key and (not user or not filename):
+            self._json({"ok": False, "error": "缺少媒体标识参数"}, 400)
+            return
+
+        row = None
+        if key and (not user or not filename):
+            try:
+                row = xdl.get_media_row(key=key)
+            except Exception:
+                row = None
 
         output_root = Path(self.app.settings["output"]).resolve()
-        candidates = [
-            output_root / user / filename,
-            output_root / filename,
-        ]
+        eff_user = user or str((row or {}).get("username") or "").lstrip("@")
+        eff_filename = filename or str((row or {}).get("filename") or "")
+        candidates: list[Path] = []
+        if row and row.get("path"):
+            candidates.append(Path(row["path"]))
+        if eff_user and eff_filename:
+            candidates.append(output_root / eff_user / eff_filename)
+        if eff_filename:
+            candidates.append(output_root / eff_filename)
+
         target = None
         for candidate in candidates:
             try:
@@ -3655,101 +4466,378 @@ class Handler(SimpleHTTPRequestHandler):
             except OSError:
                 continue
 
-        if target is None:
+        if target is not None:
+            ctype, _ = mimetypes.guess_type(str(target))
+            ctype = str((row or {}).get("mimeType") or "").strip() or ctype or "application/octet-stream"
+            size = target.stat().st_size
+            range_mode, start, end = _parse_range_header(self.headers.get("Range"), size)
+            if range_mode == "invalid":
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            status = 206 if range_mode == "partial" else 200
+            length = max(0, end - start + 1) if size > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            if download:
+                self.send_header(
+                    "Content-Disposition",
+                    f"attachment; filename*=UTF-8''{quote(target.name)}",
+                )
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
+            if length <= 0:
+                return
+            sent_bytes = 0
+            try:
+                with target.open("rb") as fh:
+                    fh.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = fh.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        sent_bytes += len(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
+            finally:
+                if sent_bytes > 0:
+                    self.app.record_stream_bytes(sent_bytes)
+            return
+
+        if row is None:
+            try:
+                row = xdl.get_media_row(
+                    key=key or None,
+                    username=user or None,
+                    filename=filename or None,
+                )
+            except Exception:
+                row = None
+
+        cloud_file_id = str((row or {}).get("cloudFileId") or "").strip()
+        if not row or not cloud_file_id:
             self._json({"ok": False, "error": "文件不存在或已移动"}, 404)
             return
 
-        ctype, _ = mimetypes.guess_type(str(target))
-        ctype = ctype or "application/octet-stream"
-        size = target.stat().st_size
+        remote_name = self._resolve_media_remote(row)
+        rclone_bin = shutil.which("rclone") or ""
+        drive_url = f"https://www.googleapis.com/drive/v3/files/{quote(cloud_file_id, safe='')}?alt=media"
         range_header = self.headers.get("Range")
-        start = 0
-        end = size - 1
-        status = 200
+        req_headers = {"Range": range_header} if range_header else {}
 
-        if range_header and size > 0:
-            match = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
-            if match:
-                raw_start, raw_end = match.group(1), match.group(2)
-                if raw_start == "" and raw_end:
-                    suffix_len = int(raw_end)
-                    start = max(0, size - suffix_len)
-                else:
-                    start = int(raw_start) if raw_start else 0
-                    if raw_end:
-                        end = min(size - 1, int(raw_end))
-                if start > end or start >= size:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.end_headers()
-                    return
-                status = 206
+        try:
+            resp = self.app._drive_api_request(
+                remote_name,
+                rclone_bin,
+                drive_url,
+                method="GET",
+                headers=req_headers,
+                timeout=60,
+                raw=True,
+            )
+        except urllib.error.HTTPError as exc:
+            code = int(exc.code)
+            cr = exc.headers.get("Content-Range") if exc.headers else None
+            try:
+                exc.close()
+            except Exception:
+                pass
+            if code == 416:
+                self.send_response(416)
+                if cr:
+                    self.send_header("Content-Range", cr)
+                self.end_headers()
+                return
+            if code == 404:
+                self._json({"ok": False, "error": "云端文件不存在或已被移除"}, 404)
+                return
+            self._json({"ok": False, "error": f"云端媒体读取失败 (HTTP {code})"}, 502)
+            return
+        except Exception as exc:
+            self._json({"ok": False, "error": f"云端媒体代理失败: {exc}"}, 502)
+            return
 
-        length = max(0, end - start + 1)
+        upstream_status = getattr(resp, "status", None)
+        if upstream_status is None and hasattr(resp, "getcode"):
+            upstream_status = resp.getcode()
+        status = 206 if upstream_status == 206 else 200
+        disp_name = Path(str(row.get("filename") or eff_filename or f"{cloud_file_id}.bin")).name
+        guessed_type, _ = mimetypes.guess_type(disp_name)
+        upstream_headers = getattr(resp, "headers", None) or {}
+        upstream_ctype = upstream_headers.get("Content-Type") if hasattr(upstream_headers, "get") else None
+        ctype = str(row.get("mimeType") or "").strip() or guessed_type or upstream_ctype or "application/octet-stream"
+        content_length = upstream_headers.get("Content-Length") if hasattr(upstream_headers, "get") else None
+        content_range = upstream_headers.get("Content-Range") if hasattr(upstream_headers, "get") else None
+
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(length))
-        if status == 206:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        if content_length is not None:
+            self.send_header("Content-Length", str(content_length))
+        if status == 206 and content_range:
+            self.send_header("Content-Range", str(content_range))
         if download:
             self.send_header(
                 "Content-Disposition",
-                f"attachment; filename*=UTF-8''{quote(target.name)}",
+                f"attachment; filename*=UTF-8''{quote(disp_name)}",
             )
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "private, max-age=300")
         self.end_headers()
 
-        if length <= 0:
-            return
+        sent_bytes = 0
         try:
-            with target.open("rb") as fh:
-                fh.seek(start)
-                remaining = length
-                while remaining > 0:
-                    chunk = fh.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                sent_bytes += len(chunk)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return
+        finally:
+            if sent_bytes > 0:
+                self.app.record_stream_bytes(sent_bytes)
+            try:
+                resp.close()
+            except Exception:
+                pass
 
     def _serve_media_thumb(self, query: dict) -> None:
         key = unquote((query.get("key") or [""])[0]).strip()
-        if not key or not xdl.THUMB_KEY_RE.fullmatch(key):
+        if not key or not MEDIA_KEY_RE.fullmatch(key):
             self._json({"ok": False, "error": "无效的缩略图索引"}, 400)
             return
 
         target = xdl.thumb_path_for_key(key)
-        if target is None:
+        thumbs_root = xdl.get_thumbs_dir().resolve()
+        if target is not None:
+            try:
+                resolved = target.resolve()
+                if resolved.is_relative_to(thumbs_root) and resolved.is_file():
+                    data = resolved.read_bytes()
+                    ctype = "image/webp" if resolved.suffix.lower() == ".webp" else "image/jpeg"
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "private, max-age=2592000, immutable")
+                    pending_cookie = getattr(self, "_pending_set_cookie", None)
+                    if pending_cookie:
+                        self.send_header("Set-Cookie", pending_cookie)
+                    self.end_headers()
+                    try:
+                        self.wfile.write(data)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        return
+                    return
+            except OSError:
+                pass
+
+        try:
+            row = xdl.get_media_row(key=key)
+        except Exception:
+            row = None
+        if not row or (not row.get("cloudThumbUrl") and not row.get("cloudFileId")):
             self._json({"ok": False, "error": "缩略图不存在"}, 404)
             return
 
-        thumbs_root = xdl.get_thumbs_dir().resolve()
-        try:
-            resolved = target.resolve()
-            if not resolved.is_relative_to(thumbs_root) or not resolved.is_file():
-                self._json({"ok": False, "error": "缩略图不存在"}, 404)
-                return
-            data = resolved.read_bytes()
-        except OSError:
-            self._json({"ok": False, "error": "缩略图读取失败"}, 404)
+        remote_name = self._resolve_media_remote(row)
+        rclone_bin = shutil.which("rclone") or ""
+        cloud_file_id = str(row.get("cloudFileId") or "").strip()
+
+        def _fetch_fresh_thumb_url() -> str:
+            if not cloud_file_id:
+                return ""
+            meta_url = f"https://www.googleapis.com/drive/v3/files/{quote(cloud_file_id, safe='')}?fields=thumbnailLink"
+            try:
+                meta = _coerce_json_response(
+                    self.app._drive_api_request(remote_name, rclone_bin, meta_url, timeout=20)
+                )
+            except Exception:
+                return ""
+            if isinstance(meta, dict):
+                return _upgrade_drive_thumb_url(meta.get("thumbnailLink"))
+            return ""
+
+        def _download_thumb(url: str) -> tuple[bytes | None, str | None, int | None]:
+            try:
+                resp = self.app._drive_api_request(
+                    remote_name, rclone_bin, url, method="GET", timeout=20, raw=True
+                )
+                if isinstance(resp, bytes):
+                    return (resp if len(resp) >= 32 else None), None, 200
+                with resp:
+                    raw_data = resp.read()
+                    hdrs = getattr(resp, "headers", None)
+                    resp_ct = hdrs.get("Content-Type") if hdrs else None
+                return (raw_data if len(raw_data) >= 32 else None), resp_ct, 200
+            except urllib.error.HTTPError as exc:
+                code = int(exc.code)
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                return None, None, code
+            except Exception:
+                return None, None, None
+
+        thumb_url = _upgrade_drive_thumb_url(row.get("cloudThumbUrl"))
+        fetched_fresh = False
+        if not thumb_url:
+            thumb_url = _fetch_fresh_thumb_url()
+            fetched_fresh = True
+        if not thumb_url:
+            self._json({"ok": False, "error": "缩略图不存在"}, 404)
             return
 
-        ctype = "image/webp" if resolved.suffix.lower() == ".webp" else "image/jpeg"
+        img_bytes, resp_ctype, err_code = _download_thumb(thumb_url)
+        if not img_bytes and not fetched_fresh and cloud_file_id and err_code in {401, 403, 404, 410, None}:
+            fresh_url = _fetch_fresh_thumb_url()
+            if fresh_url:
+                img_bytes, resp_ctype, _ = _download_thumb(fresh_url)
+
+        if not img_bytes:
+            self._json({"ok": False, "error": "云端缩略图拉取失败"}, 404)
+            return
+
+        try:
+            thumbs_root.mkdir(parents=True, exist_ok=True)
+            dest = thumbs_root / f"{key}.jpg"
+            tmp = thumbs_root / f".{key}.{os.getpid()}.{threading.get_ident()}.tmp"
+            tmp.write_bytes(img_bytes)
+            os.replace(tmp, dest)
+        except OSError:
+            pass
+
+        ctype = str(resp_ctype or "").split(";", 1)[0].strip().lower()
+        if not ctype.startswith("image/"):
+            if img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP":
+                ctype = "image/webp"
+            elif img_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+                ctype = "image/png"
+            else:
+                ctype = "image/jpeg"
+
         self.send_response(200)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "private, max-age=2592000, immutable")
+        self.send_header("Content-Length", str(len(img_bytes)))
+        self.send_header("Cache-Control", "private, max-age=604800")
         pending_cookie = getattr(self, "_pending_set_cookie", None)
         if pending_cookie:
             self.send_header("Set-Cookie", pending_cookie)
         self.end_headers()
         try:
-            self.wfile.write(data)
+            self.wfile.write(img_bytes)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return
+
+    def _handle_media_trash(self, payload: dict) -> None:
+        key = str(payload.get("key") or "").strip() or None
+        user = str(payload.get("user") or "").strip().lstrip("@") or None
+        filename = str(payload.get("filename") or "").strip() or None
+        delete_local = bool(payload.get("deleteLocal", True))
+
+        if key and not MEDIA_KEY_RE.fullmatch(key):
+            self._json({"ok": False, "error": "无效的媒体索引"}, 400)
+            return
+        if user and not USER_RE.fullmatch(user):
+            self._json({"ok": False, "error": "无效的用户名"}, 400)
+            return
+        if filename and (filename != Path(filename).name or ".." in filename):
+            self._json({"ok": False, "error": "无效的文件名"}, 400)
+            return
+        if not key and (not user or not filename):
+            self._json({"ok": False, "error": "缺少媒体标识参数"}, 400)
+            return
+
+        row = xdl.get_media_row(key=key, username=user, filename=filename)
+        if not row:
+            self._json({"ok": False, "error": "未找到对应的媒体记录"}, 404)
+            return
+
+        cloud_file_id = str(row.get("cloudFileId") or "").strip()
+        if cloud_file_id:
+            remote_name = self._resolve_media_remote(row)
+            rclone_bin = shutil.which("rclone") or ""
+            drive_url = f"https://www.googleapis.com/drive/v3/files/{quote(cloud_file_id, safe='')}"
+            try:
+                self.app._drive_api_request(
+                    remote_name,
+                    rclone_bin,
+                    drive_url,
+                    method="PATCH",
+                    json_body={"trashed": True},
+                    timeout=30,
+                )
+            except urllib.error.HTTPError as exc:
+                code = int(exc.code)
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                if code != 404:
+                    self._json(
+                        {"ok": False, "error": f"移入 Google Drive 回收站失败 (HTTP {code})"},
+                        502,
+                    )
+                    return
+            except Exception as exc:
+                self._json(
+                    {"ok": False, "error": f"移入 Google Drive 回收站失败: {exc}"},
+                    502,
+                )
+                return
+
+        if delete_local:
+            output_root = Path(self.app.settings["output"]).resolve()
+            row_user = str(row.get("username") or "").lstrip("@")
+            row_fname = str(row.get("filename") or "")
+            candidates: list[Path] = []
+            if row.get("path"):
+                candidates.append(Path(row["path"]))
+            if row_user and row_fname:
+                candidates.append(output_root / row_user / row_fname)
+            if row_fname:
+                candidates.append(output_root / row_fname)
+            for candidate in candidates:
+                try:
+                    resolved = candidate.resolve()
+                    if resolved.is_relative_to(output_root) and resolved.is_file():
+                        resolved.unlink()
+                except OSError:
+                    continue
+
+        xdl.delete_media_row(key=row["key"])
+        summary = xdl.media_summary()
+        fname_label = str(row.get("filename") or row["key"])
+        with self.app.lock:
+            self.app.store_summary.update({
+                "media": summary["media"],
+                "tweets": summary["tweets"],
+                "bytes": summary["bytes"],
+            })
+            self.app._refresh_item_counts_locked()
+            self.app.add_log(
+                "info",
+                f"已将 {fname_label} 移入 Google Drive 回收站",
+                user=str(row.get("username") or "") or None,
+            )
+            self.app.mark_dirty()
+
+        self._json({
+            "ok": True,
+            "trashed": True,
+            "key": row["key"],
+            "state": self.app.snapshot(),
+        })
 
     def _serve_shortcut_file(self, *, head_only: bool = False) -> None:
         target = (APP_DIR / "xdl-download.shortcut").resolve()
@@ -3942,12 +5030,61 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception as exc:
                 self._json({"ok": False, "error": str(exc)}, 500)
             return
+        if route == "/api/folders":
+            self.app.touch_activity()
+            keyword = (query.get("q") or [""])[0].strip() or None
+            sort_by = (query.get("sortBy") or ["updated"])[0].strip().lower()
+            if sort_by not in {"updated", "name", "count", "size", "videos"}:
+                sort_by = "updated"
+            sort_dir = (query.get("sortDir") or ["desc"])[0].strip().lower()
+            sort_dir = "asc" if sort_dir == "asc" else "desc"
+            try:
+                folders = xdl.list_creator_folders(
+                    keyword=keyword,
+                    sort_by=sort_by,
+                    sort_dir=sort_dir,
+                )
+                with self.app.lock:
+                    user_folders_map = dict(self.app.cloud_user_folders)
+                    root_folder_url = self.app.cloud_folder_url
+                enriched: list[dict] = []
+                for folder in folders:
+                    if not isinstance(folder, dict):
+                        continue
+                    item = dict(folder)
+                    fid = str(item.get("cloudFolderId") or "").strip()
+                    uname_key = str(item.get("username") or "").strip().lower()
+                    if fid:
+                        item["cloudFolderUrl"] = f"https://drive.google.com/drive/folders/{fid}"
+                    else:
+                        mapped = str(user_folders_map.get(uname_key) or "").strip()
+                        if mapped and "/folders/" not in mapped and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", mapped):
+                            mapped = f"https://drive.google.com/drive/folders/{mapped}"
+                        item["cloudFolderUrl"] = mapped
+                    enriched.append(item)
+                self._json({
+                    "ok": True,
+                    "folders": enriched,
+                    "total": len(enriched),
+                    "cloudFolderUrl": root_folder_url,
+                })
+            except Exception as exc:
+                self._json({"ok": False, "error": str(exc)}, 500)
+            return
         if route == "/api/completed":
             self.app.touch_activity()
             user = (query.get("user") or [""])[0].lstrip("@") or None
             kind = (query.get("kind") or ["all"])[0]
             storage = (query.get("storage") or ["all"])[0]
             keyword = (query.get("q") or [""])[0].strip() or None
+            sort_by = (query.get("sortBy") or ["created"])[0].strip().lower()
+            if sort_by not in {"created", "modified", "tweet", "size", "name"}:
+                sort_by = "created"
+            sort_dir = (query.get("sortDir") or ["desc"])[0].strip().lower()
+            sort_dir = "asc" if sort_dir == "asc" else "desc"
+            date_range = (query.get("dateRange") or ["all"])[0].strip().lower()
+            if date_range not in {"all", "today", "week", "month"}:
+                date_range = "all"
             try:
                 limit = int((query.get("limit") or ["300"])[0])
             except ValueError:
@@ -3958,26 +5095,46 @@ class Handler(SimpleHTTPRequestHandler):
             except ValueError:
                 offset = 0
             offset = max(0, offset)
+            kind_arg = kind if kind in {"images", "videos"} else None
+            storage_arg = storage if storage in {"local", "cloud"} else None
             try:
                 rows = xdl.list_media(
                     username=user,
                     limit=limit,
                     offset=offset,
-                    kind=kind if kind in {"images", "videos"} else None,
+                    kind=kind_arg,
                     keyword=keyword,
-                    storage=storage if storage in {"local", "cloud"} else None,
+                    storage=storage_arg,
+                    sort_by=sort_by,
+                    sort_dir=sort_dir,
+                    date_range=date_range,
                 )
+                filtered_total = int(xdl.count_media(
+                    username=user,
+                    kind=kind_arg,
+                    keyword=keyword,
+                    storage=storage_arg,
+                    sort_by=sort_by,
+                    date_range=date_range,
+                ))
                 totals = xdl.media_kind_counts()
                 self._json({
                     "ok": True,
                     "rows": rows,
                     "offset": offset,
-                    "hasMore": len(rows) >= limit,
+                    "hasMore": (offset + len(rows)) < filtered_total,
+                    "filteredTotal": filtered_total,
+                    "sortBy": sort_by,
+                    "sortDir": sort_dir,
+                    "dateRange": date_range,
                     "totals": totals,
                     "summary": xdl.media_summary(),
                 })
             except Exception as exc:
                 self._json({"ok": False, "error": str(exc)}, 500)
+            return
+        if route == "/api/traffic":
+            self._json({"ok": True, "traffic": self.app.sample_traffic(force=True)})
             return
         if route == "/api/quit":
             if self.app.cloud_mode:
@@ -4280,10 +5437,28 @@ class Handler(SimpleHTTPRequestHandler):
                     self.app.add_log("info", f"已清理 @{user} 本地媒体 {deleted_files} 个文件", user=user)
                     self.app.mark_dirty()
                 self._json({"ok": True, "deleted": deleted_files, "state": self.app.snapshot()})
+            elif route == "/api/media/trash":
+                self._handle_media_trash(payload)
             elif route == "/api/cloud-sync/test":
                 result = self.app.test_cloud_sync()
                 status = 200 if result.get("ok") else 400
                 self._json(result, status=status)
+            elif route == "/api/cloud-sync/refresh":
+                user = str(payload.get("user") or "").strip().lstrip("@") or None
+                if user and not USER_RE.fullmatch(user):
+                    self._json({"ok": False, "error": "无效的用户名"}, 400)
+                    return
+                if self.app.cloud_syncing or not self.app.cloud_sync_lock.acquire(blocking=False):
+                    self._json({"ok": False, "busy": True, "error": "云盘同步正在进行中，请稍候"}, 409)
+                    return
+                self.app.cloud_syncing = True
+                self.app.mark_dirty()
+                threading.Thread(
+                    target=self.app.refresh_cloud_index,
+                    kwargs={"user": user, "_lock_held": True},
+                    daemon=True,
+                ).start()
+                self._json({"ok": True, "started": True, "state": self.app.snapshot()})
             elif route == "/api/cloud-sync/run":
                 user = str(payload.get("user") or "").strip().lstrip("@") or None
                 if user and not USER_RE.fullmatch(user):
@@ -4298,6 +5473,13 @@ class Handler(SimpleHTTPRequestHandler):
                     daemon=True,
                 ).start()
                 self._json({"ok": True, "started": True, "state": self.app.snapshot()})
+            elif route == "/api/traffic/config":
+                try:
+                    traffic = self.app.configure_traffic(payload)
+                except (TypeError, ValueError) as exc:
+                    self._json({"ok": False, "error": str(exc)}, 400)
+                    return
+                self._json({"ok": True, "traffic": traffic, "state": self.app.snapshot()})
             elif route == "/api/retry":
                 result = self.app.retry_failures(payload.get("ids") or [])
                 self._json({"ok": True, **result, "state": self.app.snapshot()})
