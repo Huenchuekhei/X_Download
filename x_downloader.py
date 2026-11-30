@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -40,7 +41,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import quote
 
 # Windows 终端默认 GBK 编码，emoji 会报错；强制 UTF-8
 if sys.platform == "win32":
@@ -76,9 +79,10 @@ LEDGER_FILE = XDL_HOME / "downloads.sqlite3"
 DEFAULT_STOP_AFTER_SKIPS = 20
 LAST_ERROR = ""
 
-THUMB_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,80}$")
+THUMB_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,120}$")
 VIDEO_EXTS = {".mp4", ".webm", ".m4v", ".mov", ".mkv"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+TWITTER_SNOWFLAKE_EPOCH_MS = 1288834974657
 
 MEDIA_FILE_RE = re.compile(
     r"^(?P<user>[A-Za-z0-9_]{1,15})_"
@@ -199,6 +203,34 @@ def _db_connect(path: Path) -> sqlite3.Connection:
     return con
 
 
+def snowflake_to_local_str(tweet_id: str | int, fallback_date: str = "") -> str:
+    """Decode a Twitter Snowflake ID into local 'YYYY-MM-DD HH:MM:SS', with date fallback."""
+    raw = str(tweet_id).strip() if tweet_id is not None else ""
+    if raw.isascii() and raw.isdigit() and len(raw) >= 15:
+        val = int(raw)
+        if val > 4194304:
+            ts_sec = ((val >> 22) + TWITTER_SNOWFLAKE_EPOCH_MS) / 1000.0
+            try:
+                return datetime.fromtimestamp(ts_sec).strftime("%Y-%m-%d %H:%M:%S")
+            except (OverflowError, OSError, ValueError):
+                pass
+    fb = str(fallback_date or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", fb):
+        return f"{fb} 00:00:00"
+    return ""
+
+
+def _local_mtime_str(path_str: str, fallback: str = "") -> str:
+    """Return local file mtime formatted 'YYYY-MM-DD HH:MM:SS', or fallback."""
+    if path_str:
+        try:
+            st = Path(path_str).stat()
+            return datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        except (OSError, OverflowError, ValueError):
+            pass
+    return fallback
+
+
 def ensure_download_store() -> None:
     """Create gallery-dl's archive table and XDL's local media ledger."""
     with _db_connect(ARCHIVE_FILE) as con:
@@ -242,6 +274,13 @@ def ensure_download_store() -> None:
             ("cloud_url", "TEXT NOT NULL DEFAULT ''"),
             ("cloud_remote", "TEXT NOT NULL DEFAULT ''"),
             ("local_deleted", "INTEGER NOT NULL DEFAULT 0"),
+            ("cloud_created_at", "TEXT NOT NULL DEFAULT ''"),
+            ("cloud_modified_at", "TEXT NOT NULL DEFAULT ''"),
+            ("tweet_created_at", "TEXT NOT NULL DEFAULT ''"),
+            ("duration_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("mime_type", "TEXT NOT NULL DEFAULT ''"),
+            ("cloud_folder_id", "TEXT NOT NULL DEFAULT ''"),
+            ("cloud_thumb_url", "TEXT NOT NULL DEFAULT ''"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -250,6 +289,39 @@ def ensure_download_store() -> None:
             "CREATE INDEX IF NOT EXISTS idx_media_cloud "
             "ON media(cloud_synced, local_deleted)"
         )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_media_created "
+            "ON media(cloud_created_at)"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_media_modified "
+            "ON media(cloud_modified_at)"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_media_tweet_time "
+            "ON media(tweet_created_at)"
+        )
+        pending_rows = con.execute(
+            "SELECT key, tweet_id, filename FROM media WHERE tweet_created_at = ''"
+        ).fetchall()
+        if pending_rows:
+            updates: list[tuple[str, str]] = []
+            for key, tid, fname in pending_rows:
+                tid_str = str(tid or "").strip()
+                fb_date = ""
+                parsed = parse_media_name(str(fname or ""))
+                if parsed:
+                    if not tid_str:
+                        tid_str = parsed["tweet"]
+                    fb_date = parsed["date"]
+                ts_str = snowflake_to_local_str(tid_str, fb_date)
+                if ts_str:
+                    updates.append((ts_str, str(key)))
+            if updates:
+                con.executemany(
+                    "UPDATE media SET tweet_created_at = ? WHERE key = ?",
+                    updates,
+                )
 
 
 def archive_entry(tweet_id: str, media_index: int, retweet_id: int = 0) -> str:
@@ -270,18 +342,52 @@ def parse_media_name(
     return data
 
 
+def _safe_nonneg_int(value) -> int:
+    try:
+        return max(0, int(float(value or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _write_media_rows(rows: list[tuple]) -> tuple[int, int]:
     """Insert archive entries and media rows. Returns (archive_added, ledger_added)."""
     if not rows:
         return 0, 0
     ensure_download_store()
+    normalized_rows: list[tuple] = []
+    for row in rows:
+        key, username, tweet_id, media_index, filename, path_str, size, downloaded_at, source = row[:9]
+        if len(row) >= 13:
+            tweet_created_at, cloud_created_at, cloud_modified_at, mime_type = row[9:13]
+        else:
+            parsed = parse_media_name(str(filename or ""))
+            fb_date = parsed["date"] if parsed else ""
+            tweet_created_at = snowflake_to_local_str(tweet_id, fb_date)
+            cloud_created_at = str(downloaded_at or "")
+            cloud_modified_at = _local_mtime_str(str(path_str or ""), str(downloaded_at or ""))
+            mime_type = mimetypes.guess_type(str(filename or ""))[0] or ""
+        normalized_rows.append((
+            key,
+            username,
+            tweet_id,
+            media_index,
+            filename,
+            path_str,
+            size,
+            downloaded_at,
+            source,
+            tweet_created_at,
+            cloud_created_at,
+            cloud_modified_at,
+            mime_type,
+        ))
     archive_added = 0
     ledger_added = 0
     with _db_connect(ARCHIVE_FILE) as con:
         before = con.total_changes
         con.executemany(
             "INSERT OR IGNORE INTO archive (entry) VALUES (?)",
-            ((row[0],) for row in rows),
+            ((row[0],) for row in normalized_rows),
         )
         archive_added = con.total_changes - before
     with _db_connect(LEDGER_FILE) as con:
@@ -289,11 +395,16 @@ def _write_media_rows(rows: list[tuple]) -> tuple[int, int]:
         con.executemany(
             "INSERT INTO media "
             "(key, username, tweet_id, media_index, filename, path, size, "
-            " downloaded_at, source) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            " downloaded_at, source, tweet_created_at, cloud_created_at, "
+            " cloud_modified_at, mime_type) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(key) DO UPDATE SET "
-            "path = excluded.path, size = excluded.size, local_deleted = 0",
-            rows,
+            "path = excluded.path, size = excluded.size, local_deleted = 0, "
+            "tweet_created_at = CASE WHEN media.tweet_created_at = '' THEN excluded.tweet_created_at ELSE media.tweet_created_at END, "
+            "cloud_created_at = CASE WHEN media.cloud_created_at = '' THEN excluded.cloud_created_at ELSE media.cloud_created_at END, "
+            "cloud_modified_at = CASE WHEN media.cloud_modified_at = '' THEN excluded.cloud_modified_at ELSE media.cloud_modified_at END, "
+            "mime_type = CASE WHEN media.mime_type = '' THEN excluded.mime_type ELSE media.mime_type END",
+            normalized_rows,
         )
         ledger_added = con.total_changes - before
     return archive_added, ledger_added
@@ -306,6 +417,7 @@ def mark_media_cloud_synced(entries: list[dict]) -> int:
     ensure_download_store()
     updated = 0
     archive_rows: list[tuple[str]] = []
+    media_exts = VIDEO_EXTS | IMAGE_EXTS
     with _db_connect(LEDGER_FILE) as con:
         for entry in entries:
             filename = str(entry.get("filename") or "").strip()
@@ -316,60 +428,99 @@ def mark_media_cloud_synced(entries: list[dict]) -> int:
             cloud_url = str(entry.get("cloudUrl") or "").strip()
             cloud_remote = str(entry.get("cloudRemote") or "").strip()
             local_deleted = 1 if entry.get("localDeleted") else 0
-            size = max(0, int(entry.get("size") or 0))
+            size = _safe_nonneg_int(entry.get("size"))
+            cloud_created_at = str(entry.get("cloudCreatedAt") or "").strip()
+            cloud_modified_at = str(entry.get("cloudModifiedAt") or "").strip()
+            tweet_created_at_in = str(entry.get("tweetCreatedAt") or "").strip()
+            duration_ms = _safe_nonneg_int(entry.get("durationMs"))
+            mime_type_in = str(entry.get("mimeType") or "").strip()
+            cloud_folder_id = str(entry.get("cloudFolderId") or "").strip()
+            cloud_thumb_url = str(entry.get("cloudThumbUrl") or "").strip()
+
+            update_set_sql = (
+                "UPDATE media SET cloud_synced = 1, "
+                "size = CASE WHEN size = 0 AND ? > 0 THEN ? ELSE size END, "
+                "cloud_file_id = CASE WHEN ? != '' THEN ? ELSE cloud_file_id END, "
+                "cloud_url = CASE WHEN ? != '' THEN ? ELSE cloud_url END, "
+                "cloud_remote = CASE WHEN ? != '' THEN ? ELSE cloud_remote END, "
+                "local_deleted = ?, "
+                "cloud_created_at = CASE WHEN ? != '' THEN ? ELSE cloud_created_at END, "
+                "cloud_modified_at = CASE WHEN ? != '' THEN ? ELSE cloud_modified_at END, "
+                "tweet_created_at = CASE WHEN ? != '' THEN ? ELSE tweet_created_at END, "
+                "duration_ms = CASE WHEN ? > 0 THEN ? ELSE duration_ms END, "
+                "mime_type = CASE WHEN ? != '' THEN ? ELSE mime_type END, "
+                "cloud_folder_id = CASE WHEN ? != '' THEN ? ELSE cloud_folder_id END, "
+                "cloud_thumb_url = CASE WHEN ? != '' THEN ? ELSE cloud_thumb_url END "
+            )
+            update_params = (
+                size, size,
+                file_id, file_id,
+                cloud_url, cloud_url,
+                cloud_remote, cloud_remote,
+                local_deleted,
+                cloud_created_at, cloud_created_at,
+                cloud_modified_at, cloud_modified_at,
+                tweet_created_at_in, tweet_created_at_in,
+                duration_ms, duration_ms,
+                mime_type_in, mime_type_in,
+                cloud_folder_id, cloud_folder_id,
+                cloud_thumb_url, cloud_thumb_url,
+            )
             if username:
                 cur = con.execute(
-                    "UPDATE media SET cloud_synced = 1, "
-                    "size = CASE WHEN size = 0 AND ? > 0 THEN ? ELSE size END, "
-                    "cloud_file_id = CASE WHEN ? != '' THEN ? ELSE cloud_file_id END, "
-                    "cloud_url = CASE WHEN ? != '' THEN ? ELSE cloud_url END, "
-                    "cloud_remote = CASE WHEN ? != '' THEN ? ELSE cloud_remote END, "
-                    "local_deleted = ? "
-                    "WHERE lower(username) = lower(?) AND filename = ?",
-                    (
-                        size, size,
-                        file_id, file_id,
-                        cloud_url, cloud_url,
-                        cloud_remote, cloud_remote,
-                        local_deleted,
-                        username, filename,
-                    ),
+                    update_set_sql + "WHERE lower(username) = lower(?) AND filename = ?",
+                    update_params + (username, filename),
                 )
             else:
                 cur = con.execute(
-                    "UPDATE media SET cloud_synced = 1, "
-                    "size = CASE WHEN size = 0 AND ? > 0 THEN ? ELSE size END, "
-                    "cloud_file_id = CASE WHEN ? != '' THEN ? ELSE cloud_file_id END, "
-                    "cloud_url = CASE WHEN ? != '' THEN ? ELSE cloud_url END, "
-                    "cloud_remote = CASE WHEN ? != '' THEN ? ELSE cloud_remote END, "
-                    "local_deleted = ? "
-                    "WHERE filename = ?",
-                    (
-                        size, size,
-                        file_id, file_id,
-                        cloud_url, cloud_url,
-                        cloud_remote, cloud_remote,
-                        local_deleted,
-                        filename,
-                    ),
+                    update_set_sql + "WHERE filename = ?",
+                    update_params + (filename,),
                 )
             if cur.rowcount and cur.rowcount > 0:
                 updated += cur.rowcount
                 continue
 
             parsed = parse_media_name(filename, username or None)
-            if parsed is None:
+            if parsed is not None:
+                key = archive_entry(parsed["tweet"], parsed["num"])
+                row_user = username or parsed["user"]
+                tweet_id = parsed["tweet"]
+                media_index = parsed["num"]
+                parsed_date = parsed["date"]
+                downloaded_at = (
+                    str(entry.get("downloadedAt") or "").strip()
+                    or f"{parsed_date} 00:00:00"
+                )
+                is_archive_item = True
+            elif file_id and username and Path(filename).suffix.lower() in media_exts:
+                safe_fid = re.sub(r"[^A-Za-z0-9_-]", "", file_id)[:80]
+                if not safe_fid:
+                    continue
+                key = f"cloud_{safe_fid}"
+                row_user = username
+                tweet_id = ""
+                media_index = 0
+                parsed_date = ""
+                downloaded_at = (
+                    str(entry.get("downloadedAt") or "").strip()
+                    or cloud_created_at
+                    or cloud_modified_at
+                    or time.strftime("%Y-%m-%d %H:%M:%S")
+                )
+                is_archive_item = False
+            else:
                 continue
-            key = archive_entry(parsed["tweet"], parsed["num"])
-            row_user = username or parsed["user"]
-            downloaded_at = str(entry.get("downloadedAt") or "").strip() or f"{parsed['date']} 00:00:00"
+
             local_path = str(entry.get("localPath") or "").strip()
+            tweet_created_at = tweet_created_at_in or snowflake_to_local_str(tweet_id, parsed_date)
+            mime_type = mime_type_in or (mimetypes.guess_type(filename)[0] or "")
             con.execute(
                 "INSERT INTO media "
                 "(key, username, tweet_id, media_index, filename, path, size, "
                 " downloaded_at, source, cloud_synced, cloud_file_id, cloud_url, "
-                " cloud_remote, local_deleted) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'cloud', 1, ?, ?, ?, ?) "
+                " cloud_remote, local_deleted, cloud_created_at, cloud_modified_at, "
+                " tweet_created_at, duration_ms, mime_type, cloud_folder_id, cloud_thumb_url) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'cloud', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET "
                 "filename = excluded.filename, "
                 "size = CASE WHEN media.size = 0 AND excluded.size > 0 THEN excluded.size ELSE media.size END, "
@@ -377,12 +528,19 @@ def mark_media_cloud_synced(entries: list[dict]) -> int:
                 "cloud_file_id = CASE WHEN excluded.cloud_file_id != '' THEN excluded.cloud_file_id ELSE media.cloud_file_id END, "
                 "cloud_url = CASE WHEN excluded.cloud_url != '' THEN excluded.cloud_url ELSE media.cloud_url END, "
                 "cloud_remote = CASE WHEN excluded.cloud_remote != '' THEN excluded.cloud_remote ELSE media.cloud_remote END, "
-                "local_deleted = excluded.local_deleted",
+                "local_deleted = excluded.local_deleted, "
+                "cloud_created_at = CASE WHEN excluded.cloud_created_at != '' THEN excluded.cloud_created_at ELSE media.cloud_created_at END, "
+                "cloud_modified_at = CASE WHEN excluded.cloud_modified_at != '' THEN excluded.cloud_modified_at ELSE media.cloud_modified_at END, "
+                "tweet_created_at = CASE WHEN excluded.tweet_created_at != '' THEN excluded.tweet_created_at ELSE media.tweet_created_at END, "
+                "duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE media.duration_ms END, "
+                "mime_type = CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE media.mime_type END, "
+                "cloud_folder_id = CASE WHEN excluded.cloud_folder_id != '' THEN excluded.cloud_folder_id ELSE media.cloud_folder_id END, "
+                "cloud_thumb_url = CASE WHEN excluded.cloud_thumb_url != '' THEN excluded.cloud_thumb_url ELSE media.cloud_thumb_url END",
                 (
                     key,
                     row_user,
-                    parsed["tweet"],
-                    parsed["num"],
+                    tweet_id,
+                    media_index,
                     filename,
                     local_path,
                     size,
@@ -391,9 +549,17 @@ def mark_media_cloud_synced(entries: list[dict]) -> int:
                     cloud_url,
                     cloud_remote,
                     local_deleted,
+                    cloud_created_at,
+                    cloud_modified_at,
+                    tweet_created_at,
+                    duration_ms,
+                    mime_type,
+                    cloud_folder_id,
+                    cloud_thumb_url,
                 ),
             )
-            archive_rows.append((key,))
+            if is_archive_item:
+                archive_rows.append((key,))
             updated += 1
     if archive_rows:
         with _db_connect(ARCHIVE_FILE) as acon:
@@ -854,41 +1020,216 @@ def thumbs_summary() -> dict:
     }
 
 
+_MEDIA_SELECT_COLS = (
+    "key, username, tweet_id, media_index, filename, path, size, "
+    "downloaded_at, source, cloud_synced, cloud_file_id, cloud_url, "
+    "cloud_remote, local_deleted, cloud_created_at, cloud_modified_at, "
+    "tweet_created_at, duration_ms, mime_type, cloud_folder_id, cloud_thumb_url"
+)
+_CREATED_EXPR = "CASE WHEN cloud_created_at != '' THEN cloud_created_at ELSE downloaded_at END"
+_MODIFIED_EXPR = "CASE WHEN cloud_modified_at != '' THEN cloud_modified_at ELSE downloaded_at END"
+_TWEET_EXPR = "CASE WHEN tweet_created_at != '' THEN tweet_created_at ELSE downloaded_at END"
+_VIDEO_LIKE_SQL = (
+    "(" + " OR ".join(f"lower(filename) LIKE '%{ext}'" for ext in sorted(VIDEO_EXTS)) + ")"
+)
+
+
+def _normalize_media_row(row: tuple) -> dict:
+    key = str(row[0] or "")
+    path_str = row[5] or ""
+    downloaded_at = row[7] or ""
+    cloud_synced = bool(row[9])
+    cloud_file_id = row[10] or ""
+    local_deleted = bool(row[13])
+    cloud_created_at = row[14] or ""
+    cloud_modified_at = row[15] or ""
+    tweet_created_at = row[16] or ""
+    duration_ms = int(row[17] or 0)
+    mime_type = row[18] or ""
+    cloud_folder_id = row[19] or ""
+    cloud_thumb_url = row[20] or ""
+    has_thumb = thumb_path_for_key(key) is not None
+    has_cloud_thumb = bool(cloud_thumb_url or (cloud_synced and cloud_file_id))
+    quoted_key = quote(key)
+    return {
+        "key": key,
+        "username": row[1] or "",
+        "tweetId": row[2] or "",
+        "mediaIndex": row[3],
+        "filename": row[4] or "",
+        "path": path_str,
+        "size": row[6],
+        "downloadedAt": downloaded_at,
+        "source": row[8] or "",
+        "cloudSynced": cloud_synced,
+        "cloudFileId": cloud_file_id,
+        "cloudUrl": row[11] or "",
+        "cloudRemote": row[12] or "",
+        "localDeleted": local_deleted,
+        "localExists": _is_local_file_present(path_str, local_deleted),
+        "createdAt": cloud_created_at or downloaded_at,
+        "modifiedAt": cloud_modified_at or downloaded_at,
+        "tweetAt": tweet_created_at or downloaded_at,
+        "durationMs": duration_ms,
+        "mimeType": mime_type,
+        "cloudFolderId": cloud_folder_id,
+        "cloudThumbUrl": cloud_thumb_url,
+        "hasThumb": has_thumb,
+        "hasCloudThumb": has_cloud_thumb,
+        "thumbUrl": f"/api/media/thumb?key={quoted_key}" if (has_thumb or has_cloud_thumb) else "",
+        "streamUrl": f"/api/media/file?key={quoted_key}",
+        "downloadUrl": f"/api/media/file?key={quoted_key}&download=1",
+    }
+
+
+def _find_media_row_clause(
+    username: str | None = None,
+    filename: str | None = None,
+    key: str | None = None,
+    cloud_file_id: str | None = None,
+) -> tuple[str, list] | None:
+    key_val = str(key or "").strip()
+    fid_val = str(cloud_file_id or "").strip()
+    user_val = str(username or "").strip().lstrip("@")
+    fname_val = str(filename or "").strip()
+    if not (key_val or fid_val or fname_val):
+        return None
+    clauses: list[str] = []
+    params: list = []
+    if key_val:
+        clauses.append("key = ?")
+        params.append(key_val)
+    if fid_val:
+        clauses.append("cloud_file_id = ?")
+        params.append(fid_val)
+    if user_val:
+        clauses.append("lower(username) = lower(?)")
+        params.append(user_val)
+    if fname_val:
+        clauses.append("filename = ?")
+        params.append(fname_val)
+    return " AND ".join(clauses), params
+
+
+def get_media_row(
+    username: str | None = None,
+    filename: str | None = None,
+    key: str | None = None,
+    cloud_file_id: str | None = None,
+) -> dict | None:
+    """Look up a single media ledger row and return its normalized dict."""
+    found = _find_media_row_clause(
+        username=username,
+        filename=filename,
+        key=key,
+        cloud_file_id=cloud_file_id,
+    )
+    if found is None:
+        return None
+    where_sql, params = found
+    ensure_download_store()
+    with _db_connect(LEDGER_FILE) as con:
+        row = con.execute(
+            f"SELECT {_MEDIA_SELECT_COLS} FROM media WHERE {where_sql} "
+            "ORDER BY rowid DESC LIMIT 1",
+            params,
+        ).fetchone()
+    return _normalize_media_row(row) if row else None
+
+
+def delete_media_row(
+    key: str | None = None,
+    cloud_file_id: str | None = None,
+    username: str | None = None,
+    filename: str | None = None,
+) -> dict | None:
+    """Delete a media row from the ledger (keeping archive.sqlite3 intact) and remove its thumb."""
+    found = _find_media_row_clause(
+        username=username,
+        filename=filename,
+        key=key,
+        cloud_file_id=cloud_file_id,
+    )
+    if found is None:
+        return None
+    where_sql, params = found
+    ensure_download_store()
+    with _db_connect(LEDGER_FILE) as con:
+        row = con.execute(
+            f"SELECT {_MEDIA_SELECT_COLS} FROM media WHERE {where_sql} "
+            "ORDER BY rowid DESC LIMIT 1",
+            params,
+        ).fetchone()
+        if not row:
+            return None
+        normalized = _normalize_media_row(row)
+        con.execute("DELETE FROM media WHERE key = ?", (normalized["key"],))
+    delete_thumb_for_key(normalized["key"])
+    return normalized
+
+
 def recent_media(username: str, limit: int = 8) -> list[dict]:
     ensure_download_store()
     with _db_connect(LEDGER_FILE) as con:
-        cursor = con.execute(
-            "SELECT key, tweet_id, media_index, filename, path, size, "
-            "       downloaded_at, source, cloud_synced, cloud_file_id, "
-            "       cloud_url, cloud_remote, local_deleted "
-            "FROM media WHERE lower(username)=lower(?) "
-            "ORDER BY downloaded_at DESC, rowid DESC LIMIT ?",
-            (username, max(1, min(200, int(limit)))),
-        )
-        rows = cursor.fetchall()
-    result: list[dict] = []
-    for row in rows:
-        key = str(row[0] or "")
-        has_thumb = thumb_path_for_key(key) is not None
-        result.append({
-            "key": key,
-            "tweetId": row[1],
-            "mediaIndex": row[2],
-            "filename": row[3],
-            "path": row[4],
-            "size": row[5],
-            "downloadedAt": row[6],
-            "source": row[7],
-            "cloudSynced": bool(row[8]),
-            "cloudFileId": row[9] or "",
-            "cloudUrl": row[10] or "",
-            "cloudRemote": row[11] or "",
-            "localDeleted": bool(row[12]),
-            "localExists": _is_local_file_present(row[4] or "", bool(row[12])),
-            "hasThumb": has_thumb,
-            "thumbUrl": f"/api/media/thumb?key={key}" if has_thumb else "",
-        })
-    return result
+        rows = con.execute(
+            f"SELECT {_MEDIA_SELECT_COLS} FROM media "
+            "WHERE lower(username)=lower(?) "
+            f"ORDER BY {_CREATED_EXPR} DESC, rowid DESC LIMIT ?",
+            (username.lstrip("@"), max(1, min(200, int(limit)))),
+        ).fetchall()
+    return [_normalize_media_row(row) for row in rows]
+
+
+def _build_media_where(
+    username: str | None = None,
+    kind: str | None = None,
+    keyword: str | None = None,
+    storage: str | None = None,
+    sort_by: str = "created",
+    date_range: str = "all",
+) -> tuple[str, list]:
+    clauses = ["1=1"]
+    params: list = []
+    if username:
+        user_val = str(username).strip().lstrip("@")
+        if user_val:
+            clauses.append("lower(username)=lower(?)")
+            params.append(user_val)
+    if kind == "images":
+        clauses.append(f"NOT {_VIDEO_LIKE_SQL}")
+    elif kind == "videos":
+        clauses.append(_VIDEO_LIKE_SQL)
+    if storage == "local":
+        clauses.append("local_deleted = 0")
+    elif storage == "cloud":
+        clauses.append("cloud_synced = 1")
+    if keyword:
+        kw = str(keyword).strip().lower()
+        if kw:
+            clauses.append("(lower(filename) LIKE ? OR lower(username) LIKE ?)")
+            like = f"%{kw}%"
+            params.extend([like, like])
+
+    sb = str(sort_by or "created").strip().lower()
+    dr = str(date_range or "all").strip().lower()
+    if dr in {"today", "week", "month"}:
+        if sb == "modified":
+            time_expr = _MODIFIED_EXPR
+        elif sb == "tweet":
+            time_expr = _TWEET_EXPR
+        else:
+            time_expr = _CREATED_EXPR
+        now_dt = datetime.now()
+        if dr == "today":
+            cutoff = now_dt.strftime("%Y-%m-%d 00:00:00")
+        elif dr == "week":
+            cutoff = (now_dt - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            cutoff = (now_dt - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+        clauses.append(f"{time_expr} >= ?")
+        params.append(cutoff)
+
+    return " AND ".join(clauses), params
 
 
 def list_media(
@@ -898,72 +1239,169 @@ def list_media(
     kind: str | None = None,
     keyword: str | None = None,
     storage: str | None = None,
+    sort_by: str = "created",
+    sort_dir: str = "desc",
+    date_range: str = "all",
 ) -> list[dict]:
-    """Return downloaded media across all users, newest first."""
+    """Return downloaded media across all users with sorting, filtering, and pagination."""
     ensure_download_store()
-    sql = [
-        "SELECT key, username, tweet_id, media_index, filename, path, size,",
-        "       downloaded_at, source, cloud_synced, cloud_file_id,",
-        "       cloud_url, cloud_remote, local_deleted FROM media WHERE 1=1",
-    ]
-    params: list = []
-    if username:
-        sql.append("AND lower(username)=lower(?)")
-        params.append(username)
-    if kind == "images":
-        sql.append("AND lower(filename) NOT LIKE '%.mp4'")
-        sql.append("AND lower(filename) NOT LIKE '%.webm'")
-        sql.append("AND lower(filename) NOT LIKE '%.m4v'")
-    elif kind == "videos":
-        sql.append("AND (lower(filename) LIKE '%.mp4'")
-        sql.append("     OR lower(filename) LIKE '%.webm'")
-        sql.append("     OR lower(filename) LIKE '%.m4v')")
-    if storage == "local":
-        sql.append("AND local_deleted = 0")
-    elif storage == "cloud":
-        sql.append("AND cloud_synced = 1")
-    if keyword:
-        sql.append("AND (lower(filename) LIKE ? OR lower(username) LIKE ?)")
-        like = f"%{keyword.lower()}%"
-        params.extend([like, like])
-    sql.append("ORDER BY downloaded_at DESC, rowid DESC LIMIT ? OFFSET ?")
+    sb = str(sort_by or "created").strip().lower()
+    if sb not in {"created", "modified", "tweet", "size", "name"}:
+        sb = "created"
+    direction = "ASC" if str(sort_dir or "desc").strip().lower() == "asc" else "DESC"
+    where_sql, params = _build_media_where(
+        username=username,
+        kind=kind,
+        keyword=keyword,
+        storage=storage,
+        sort_by=sb,
+        date_range=date_range,
+    )
+    order_map = {
+        "created": f"{_CREATED_EXPR} {direction}, rowid {direction}",
+        "modified": f"{_MODIFIED_EXPR} {direction}, rowid {direction}",
+        "tweet": f"{_TWEET_EXPR} {direction}, rowid {direction}",
+        "size": f"size {direction}, {_CREATED_EXPR} DESC, rowid DESC",
+        "name": f"lower(filename) {direction}, rowid {direction}",
+    }
+    sql = (
+        f"SELECT {_MEDIA_SELECT_COLS} FROM media WHERE {where_sql} "
+        f"ORDER BY {order_map[sb]} LIMIT ? OFFSET ?"
+    )
     params.extend([max(1, min(5000, int(limit))), max(0, int(offset))])
 
     with _db_connect(LEDGER_FILE) as con:
-        rows = con.execute(" ".join(sql), params).fetchall()
-    result: list[dict] = []
-    for row in rows:
-        key = str(row[0] or "")
-        has_thumb = thumb_path_for_key(key) is not None
-        result.append({
-            "key": key,
-            "username": row[1],
-            "tweetId": row[2],
-            "mediaIndex": row[3],
-            "filename": row[4],
-            "path": row[5],
-            "size": row[6],
-            "downloadedAt": row[7],
-            "source": row[8],
-            "cloudSynced": bool(row[9]),
-            "cloudFileId": row[10] or "",
-            "cloudUrl": row[11] or "",
-            "cloudRemote": row[12] or "",
-            "localDeleted": bool(row[13]),
-            "localExists": _is_local_file_present(row[5] or "", bool(row[13])),
-            "hasThumb": has_thumb,
-            "thumbUrl": f"/api/media/thumb?key={key}" if has_thumb else "",
+        rows = con.execute(sql, params).fetchall()
+    return [_normalize_media_row(row) for row in rows]
+
+
+def count_media(
+    username: str | None = None,
+    kind: str | None = None,
+    keyword: str | None = None,
+    storage: str | None = None,
+    sort_by: str = "created",
+    sort_dir: str = "desc",
+    date_range: str = "all",
+) -> int:
+    """Count media rows matching the same filter criteria as list_media."""
+    del sort_dir
+    ensure_download_store()
+    sb = str(sort_by or "created").strip().lower()
+    if sb not in {"created", "modified", "tweet", "size", "name"}:
+        sb = "created"
+    where_sql, params = _build_media_where(
+        username=username,
+        kind=kind,
+        keyword=keyword,
+        storage=storage,
+        sort_by=sb,
+        date_range=date_range,
+    )
+    with _db_connect(LEDGER_FILE) as con:
+        row = con.execute(
+            f"SELECT COUNT(*) FROM media WHERE {where_sql}",
+            params,
+        ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def list_creator_folders(
+    keyword: str | None = None,
+    sort_by: str = "updated",
+    sort_dir: str = "desc",
+) -> list[dict]:
+    """Group media by creator username and return Drive folder metadata."""
+    ensure_download_store()
+    where_clauses = ["username != ''"]
+    params: list = []
+    if keyword:
+        kw = str(keyword).strip().lstrip("@").lower()
+        if kw:
+            where_clauses.append("lower(username) LIKE ?")
+            params.append(f"%{kw}%")
+    where_sql = " AND ".join(where_clauses)
+
+    agg_sql = (
+        "SELECT "
+        "    lower(username) AS ukey, "
+        "    COUNT(*) AS total_count, "
+        f"    SUM(CASE WHEN {_VIDEO_LIKE_SQL} THEN 1 ELSE 0 END) AS video_count, "
+        "    SUM(CASE WHEN local_deleted = 0 THEN 1 ELSE 0 END) AS local_count, "
+        "    SUM(CASE WHEN cloud_synced = 1 THEN 1 ELSE 0 END) AS cloud_count, "
+        "    COALESCE(SUM(size), 0) AS total_bytes, "
+        f"    MAX({_CREATED_EXPR}) AS latest_created_at, "
+        f"    MAX({_MODIFIED_EXPR}) AS latest_modified_at "
+        f"FROM media WHERE {where_sql} GROUP BY lower(username)"
+    )
+    detail_sql = (
+        "SELECT lower(username), username, key, cloud_synced, cloud_file_id, "
+        "       cloud_folder_id, cloud_thumb_url "
+        f"FROM media WHERE {where_sql} "
+        f"ORDER BY {_CREATED_EXPR} DESC, rowid DESC"
+    )
+    with _db_connect(LEDGER_FILE) as con:
+        agg_rows = con.execute(agg_sql, params).fetchall()
+        detail_rows = con.execute(detail_sql, params).fetchall()
+
+    display_names: dict[str, str] = {}
+    folder_ids: dict[str, str] = {}
+    covers: dict[str, list[str]] = {}
+    for ukey, uname, key, cloud_synced, cloud_file_id, cloud_folder_id, cloud_thumb_url in detail_rows:
+        if ukey not in display_names and uname:
+            display_names[ukey] = str(uname)
+        if ukey not in folder_ids and cloud_folder_id:
+            folder_ids[ukey] = str(cloud_folder_id)
+        bucket = covers.setdefault(ukey, [])
+        if len(bucket) < 4:
+            key_str = str(key or "")
+            has_thumb = bool(cloud_thumb_url or (cloud_synced and cloud_file_id)) or (
+                thumb_path_for_key(key_str) is not None
+            )
+            if has_thumb:
+                bucket.append(f"/api/media/thumb?key={quote(key_str)}")
+
+    folders: list[dict] = []
+    for row in agg_rows:
+        ukey = row[0]
+        total_count = int(row[1] or 0)
+        video_count = int(row[2] or 0)
+        latest_created = str(row[6] or "")
+        latest_modified = str(row[7] or "")
+        folders.append({
+            "username": display_names.get(ukey, ukey),
+            "totalCount": total_count,
+            "videoCount": video_count,
+            "imageCount": max(0, total_count - video_count),
+            "localCount": int(row[3] or 0),
+            "cloudCount": int(row[4] or 0),
+            "totalBytes": int(row[5] or 0),
+            "latestCreatedAt": latest_created,
+            "latestModifiedAt": latest_modified,
+            "latestAt": max(latest_created, latest_modified),
+            "cloudFolderId": folder_ids.get(ukey, ""),
+            "coverThumbs": covers.get(ukey, []),
         })
-    return result
+
+    sb = str(sort_by or "updated").strip().lower()
+    if sb not in {"updated", "name", "count", "size", "videos"}:
+        sb = "updated"
+    reverse = str(sort_dir or "desc").strip().lower() != "asc"
+    sort_keys = {
+        "updated": lambda item: (item["latestAt"], item["username"].lower()),
+        "name": lambda item: item["username"].lower(),
+        "count": lambda item: (item["totalCount"], item["latestAt"]),
+        "size": lambda item: (item["totalBytes"], item["latestAt"]),
+        "videos": lambda item: (item["videoCount"], item["latestAt"]),
+    }
+    folders.sort(key=sort_keys[sb], reverse=reverse)
+    return folders
 
 
 def media_kind_counts() -> dict:
     """Count downloaded media by kind in one pass."""
     ensure_download_store()
-    video_sql = (
-        "SELECT COUNT(*) FROM media WHERE lower(filename) LIKE '%.mp4' "
-        "OR lower(filename) LIKE '%.webm' OR lower(filename) LIKE '%.m4v'"
-    )
+    video_sql = f"SELECT COUNT(*) FROM media WHERE {_VIDEO_LIKE_SQL}"
     with _db_connect(LEDGER_FILE) as con:
         total = con.execute("SELECT COUNT(*) FROM media").fetchone()[0]
         videos = con.execute(video_sql).fetchone()[0]
