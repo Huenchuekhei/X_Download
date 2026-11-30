@@ -47,6 +47,12 @@ AUTH_FILE = xdl.XDL_HOME / "auth.json"
 AUTH_DB_FILE = xdl.XDL_HOME / "auth.sqlite3"
 RCLONE_CONFIG_FILE = xdl.XDL_HOME / "rclone.conf"
 CLOUD_TARGET_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}:[A-Za-z0-9_./-]{0,128}$")
+RCLONE_TRANSFERS = 3
+RCLONE_BUFFER_SIZE = "8M"
+RCLONE_DRIVE_CHUNK_SIZE = "32M"
+CLOUD_BATCH_BYTES_THRESHOLD = 512 * 1024 * 1024
+CLOUD_FREE_SPACE_FLOOR_BYTES = 2 * 1024 * 1024 * 1024
+DRIVE_NAME_QUERY_BATCH = 20
 
 
 def sanitize_cloud_target(raw: str | None) -> str:
@@ -686,9 +692,12 @@ class AppState:
         self._proxy_checked = 0.0
         self._proxy_online = False
         self._rclone_checked = 0.0
+        self._rclone_conf_mtime_ns = -1
         self._rclone_info = {"installed": False, "configured": False, "remotes": []}
         self.cloud_sync_lock = threading.Lock()
         self.cloud_syncing = False
+        self._pending_cloud_users: set[str] = set()
+        self._cloud_dispatch_active = False
         self.cloud_last_sync = {
             "at": None,
             "status": "idle",
@@ -993,8 +1002,19 @@ class AppState:
                 "env": self.env_snapshot(),
             }
 
+    def _rclone_conf_mtime(self) -> int:
+        try:
+            return RCLONE_CONFIG_FILE.stat().st_mtime_ns
+        except OSError:
+            return -1
+
     def probe_rclone(self, force: bool = False) -> dict:
-        if not force and time.time() - self._rclone_checked < 5:
+        conf_mtime = self._rclone_conf_mtime()
+        if (
+            not force
+            and conf_mtime == self._rclone_conf_mtime_ns
+            and time.time() - self._rclone_checked < 30
+        ):
             return dict(self._rclone_info)
         rclone_bin = shutil.which("rclone")
         remotes: list[str] = []
@@ -1022,6 +1042,7 @@ class AppState:
             "remotes": remotes,
         }
         self._rclone_checked = time.time()
+        self._rclone_conf_mtime_ns = conf_mtime
         return dict(self._rclone_info)
 
     def env_snapshot(self) -> dict:
@@ -1144,10 +1165,11 @@ class AppState:
                 self.store_ready = True
                 target = sanitize_cloud_target(self.settings.get("cloudSyncTarget"))
                 output_root = Path(self.settings["output"]).resolve()
+                flat_layout = self.settings.get("layout") == "flat"
                 need_cloud_reconcile = (
                     summary["media"] == 0
                     or not self.cloud_folder_url
-                    or not self.cloud_user_folders
+                    or (not flat_layout and not self.cloud_user_folders)
                 )
             if result["files"]:
                 msg = f"XDL 已标记 {result['files']} 个历史文件（{summary['tweets']} 条推文）"
@@ -1568,10 +1590,16 @@ class AppState:
 
     def update_settings(self, payload: dict) -> dict:
         with self.lock:
+            old_target = self.settings.get("cloudSyncTarget")
             for key in self.settings:
                 if key in payload:
                     self.settings[key] = payload[key]
             self._sanitize_settings_locked()
+            if self.settings.get("cloudSyncTarget") != old_target:
+                self.cloud_folder_url = ""
+                self.cloud_folder_target = ""
+                self.cloud_user_folders.clear()
+                self.cloud_quota = None
             self.mark_dirty()
             return dict(self.settings)
 
@@ -1857,6 +1885,8 @@ class AppState:
                 self.elapsed_base += int((time.time() - self.started_at) * 1000)
                 self.started_at = None
             self.add_log("warn", "已暂停调度：当前活跃账号完成后不再启动新任务")
+            if self.settings.get("cloudSyncEnabled") and self._pending_cloud_users:
+                self._dispatch_pending_cloud_sync_locked()
             self.mark_dirty()
 
     def stop_all(self) -> dict:
@@ -1878,6 +1908,8 @@ class AppState:
                     except OSError:
                         pass
             self.add_log("warn", "已停止所有进行中的下载任务")
+            if self.settings.get("cloudSyncEnabled") and self._pending_cloud_users:
+                self._dispatch_pending_cloud_sync_locked()
             self.mark_dirty()
             return {"ok": True}
 
@@ -2129,11 +2161,7 @@ class AppState:
             self.mark_dirty()
 
         if settings.get("cloudSyncEnabled") and (run_stats["newFiles"] > 0 or local_files_count > 0):
-            threading.Thread(
-                target=self.sync_to_cloud,
-                kwargs={"user": user, "trigger": "auto"},
-                daemon=True,
-            ).start()
+            self._enqueue_auto_cloud_sync(user)
 
     def _resolve_gallery_env(self, settings: dict) -> tuple[str | None, str | None, str | None]:
         """Resolve (cookies_config, proxy, error_message) from settings."""
@@ -2989,6 +3017,8 @@ class AppState:
         self.mark_dirty()
         if self.settings.get("autoRetry") and retryable:
             self.retry_failures([failure["id"] for failure in retryable])
+        if self.settings.get("cloudSyncEnabled") and self._pending_cloud_users and not self.running:
+            self._dispatch_pending_cloud_sync_locked()
 
     # ---------- Google Drive cloud sync (rclone) ----------
 
@@ -3073,6 +3103,20 @@ class AppState:
         if not clean_path:
             folder_url = "https://drive.google.com/drive/my-drive"
         else:
+            if not force and self._is_gdrive_remote(remote_name):
+                token = self._read_gdrive_access_token(remote_name, rclone_bin, force_refresh=False)
+                if token:
+                    try:
+                        fid = self._resolve_drive_root_folder_id(
+                            remote_name, rclone_bin, target, _allow_rclone_fallback=False
+                        )
+                        if fid:
+                            with self.lock:
+                                if self.cloud_folder_url and self.cloud_folder_target == target:
+                                    return self.cloud_folder_url
+                    except Exception:
+                        pass
+
             parent_path, leaf = (
                 clean_path.rsplit("/", 1) if "/" in clean_path else ("", clean_path)
             )
@@ -3205,20 +3249,32 @@ class AppState:
         self.mark_dirty()
         return dict(quota)
 
-    def _is_gdrive_remote(self, remote_name: str) -> bool:
+    def _get_rclone_remote_meta(self, remote_name: str) -> dict:
+        meta = {"exists": False, "is_drive": False, "root_folder_id": ""}
         if not RCLONE_CONFIG_FILE.is_file():
-            return False
+            return meta
         cfg = configparser.ConfigParser(interpolation=None)
         try:
             cfg.read(str(RCLONE_CONFIG_FILE), encoding="utf-8")
         except Exception:
-            return False
+            return meta
         if not cfg.has_section(remote_name):
-            return False
-        return cfg.get(remote_name, "type", fallback="").strip().lower() == "drive"
+            return meta
+        meta["exists"] = True
+        meta["is_drive"] = cfg.get(remote_name, "type", fallback="").strip().lower() == "drive"
+        meta["root_folder_id"] = cfg.get(remote_name, "root_folder_id", fallback="").strip()
+        return meta
+
+    def _is_gdrive_remote(self, remote_name: str) -> bool:
+        return bool(self._get_rclone_remote_meta(remote_name)["is_drive"])
 
     def _resolve_drive_root_folder_id(
-        self, remote_name: str, rclone_bin: str, target: str
+        self,
+        remote_name: str,
+        rclone_bin: str,
+        target: str,
+        *,
+        _allow_rclone_fallback: bool = True,
     ) -> str:
         clean_path = target.split(":", 1)[1].strip("/") if ":" in target else ""
         if not clean_path:
@@ -3263,7 +3319,7 @@ class AppState:
                 self.cloud_folder_target = target
             return cur_id
 
-        if rclone_bin:
+        if _allow_rclone_fallback and rclone_bin:
             resolved_url = self._resolve_root_folder_url(rclone_bin, target, force=False)
             fid = _extract_drive_folder_id(resolved_url)
             if fid:
@@ -3277,6 +3333,8 @@ class AppState:
         target: str,
         output_root: Path,
         user: str | None = None,
+        *,
+        expected_files_by_user: dict[str, set[str]] | None = None,
     ) -> tuple[list[dict], int]:
         root_id = self._resolve_drive_root_folder_id(remote_name, rclone_bin, target)
         if not root_id:
@@ -3313,19 +3371,82 @@ class AppState:
         )
         found_user_folders: dict[str, str] = {}
         user_folders: list[tuple[str, str]] = []
+        subfolders_queried = False
 
-        subfolders = _list_folder(
-            root_id,
-            "mimeType = 'application/vnd.google-apps.folder'",
-            "nextPageToken,files(id,name)",
-        )
-        for folder in subfolders:
-            fname = str(folder.get("name") or "").strip()
-            fid = str(folder.get("id") or "").strip()
-            if fname and fid and USER_RE.fullmatch(fname):
-                found_user_folders[fname.lower()] = f"https://drive.google.com/drive/folders/{fid}"
-                if not user or fname.lower() == user.lower():
-                    user_folders.append((fname, fid))
+        def _scan_subfolders(wanted_lower: set[str] | None) -> list[tuple[str, str]]:
+            nonlocal subfolders_queried
+            subfolders_queried = True
+            matched: list[tuple[str, str]] = []
+            subfolders = _list_folder(
+                root_id,
+                "mimeType = 'application/vnd.google-apps.folder'",
+                "nextPageToken,files(id,name)",
+            )
+            for folder in subfolders:
+                fname = str(folder.get("name") or "").strip()
+                fid = str(folder.get("id") or "").strip()
+                if fname and fid and USER_RE.fullmatch(fname):
+                    found_user_folders[fname.lower()] = f"https://drive.google.com/drive/folders/{fid}"
+                    if wanted_lower is None or fname.lower() in wanted_lower:
+                        matched.append((fname, fid))
+            return matched
+
+        def _list_folder_for_names(folder_id: str, wanted_names: set[str] | None) -> list[dict]:
+            if wanted_names is None:
+                return _list_folder(
+                    folder_id,
+                    "mimeType != 'application/vnd.google-apps.folder'",
+                    file_fields,
+                )
+            if not wanted_names:
+                return []
+            if len(wanted_names) <= DRIVE_NAME_QUERY_BATCH * 3:
+                items: list[dict] = []
+                names_list = sorted(wanted_names)
+                for idx in range(0, len(names_list), DRIVE_NAME_QUERY_BATCH):
+                    batch = names_list[idx:idx + DRIVE_NAME_QUERY_BATCH]
+                    or_clause = " or ".join(f"name = '{_escape_drive_query(n)}'" for n in batch)
+                    extra = f"mimeType != 'application/vnd.google-apps.folder' and ({or_clause})"
+                    items.extend(_list_folder(folder_id, extra, file_fields))
+                return items
+            all_items = _list_folder(
+                folder_id,
+                "mimeType != 'application/vnd.google-apps.folder'",
+                file_fields,
+            )
+            return [it for it in all_items if str(it.get("name") or "").strip() in wanted_names]
+
+        expected_by_lower: dict[str, set[str]] = {}
+        wanted_root_names: set[str] | None = None
+        if expected_files_by_user is not None:
+            for k, names in expected_files_by_user.items():
+                if not names:
+                    continue
+                if k:
+                    expected_by_lower.setdefault(k.lower(), set()).update(names)
+                else:
+                    wanted_root_names = set(names)
+            if wanted_root_names is None:
+                wanted_root_names = set()
+
+            with self.lock:
+                cached_urls = dict(self.cloud_user_folders)
+            missing_users: set[str] = set()
+            for u_key in sorted(expected_by_lower):
+                cached_fid = _extract_drive_folder_id(cached_urls.get(u_key))
+                if cached_fid:
+                    display_user = next(
+                        (k for k in expected_files_by_user if k and k.lower() == u_key),
+                        u_key,
+                    )
+                    user_folders.append((display_user, cached_fid))
+                else:
+                    missing_users.add(u_key)
+            if missing_users:
+                user_folders = _scan_subfolders(set(expected_by_lower))
+        else:
+            wanted = {user.lower()} if user else None
+            user_folders = _scan_subfolders(wanted)
 
         entries: list[dict] = []
 
@@ -3389,34 +3510,57 @@ class AppState:
                 "localPath": local_path,
             })
 
-        for uname, fid in user_folders:
-            folder_files = _list_folder(
-                fid,
-                "mimeType != 'application/vnd.google-apps.folder'",
-                file_fields,
-            )
+        def _fetch_user_folder(pair: tuple[str, str]) -> tuple[str, str, list[dict]]:
+            uname, fid = pair
+            wanted_names = expected_by_lower.get(uname.lower()) if expected_files_by_user is not None else None
+            return uname, fid, _list_folder_for_names(fid, wanted_names)
+
+        fetched_folders: list[tuple[str, str, list[dict]]] = []
+        if len(user_folders) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(user_folders))) as pool:
+                fetched_folders = list(pool.map(_fetch_user_folder, user_folders))
+        elif user_folders:
+            fetched_folders = [_fetch_user_folder(user_folders[0])]
+
+        # Heal stale cached folder IDs if an expected upload folder returned nothing
+        if expected_files_by_user is not None and not subfolders_queried:
+            stale_users = {
+                uname.lower()
+                for uname, _, items in fetched_folders
+                if not items and expected_by_lower.get(uname.lower())
+            }
+            if stale_users:
+                refreshed = _scan_subfolders(set(expected_by_lower))
+                refreshed_map = {uname.lower(): (uname, fid) for uname, fid in refreshed}
+                repaired: list[tuple[str, str, list[dict]]] = []
+                for uname, old_fid, items in fetched_folders:
+                    new_pair = refreshed_map.get(uname.lower())
+                    if uname.lower() in stale_users and new_pair and new_pair[1] != old_fid:
+                        repaired.append(_fetch_user_folder(new_pair))
+                    else:
+                        repaired.append((uname, old_fid, items))
+                fetched_folders = repaired
+
+        for uname, fid, folder_files in fetched_folders:
             for item in folder_files:
                 _append_drive_item(item, uname, fid, is_root_flat=False)
 
         # Direct files in root folder (flat layout)
-        root_files = _list_folder(
-            root_id,
-            "mimeType != 'application/vnd.google-apps.folder'",
-            file_fields,
-        )
-        for item in root_files:
-            name = str(item.get("name") or "").strip()
-            if not name:
-                continue
-            item_user = ""
-            parsed_name = xdl.parse_media_name(name)
-            if parsed_name:
-                item_user = parsed_name["user"]
-            elif user and name.lower().startswith(f"{user.lower()}_"):
-                item_user = user
-            if user and item_user.lower() != user.lower():
-                continue
-            _append_drive_item(item, item_user, root_id, is_root_flat=True)
+        if wanted_root_names is None or wanted_root_names:
+            root_files = _list_folder_for_names(root_id, wanted_root_names)
+            for item in root_files:
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                item_user = ""
+                parsed_name = xdl.parse_media_name(name)
+                if parsed_name:
+                    item_user = parsed_name["user"]
+                elif user and name.lower().startswith(f"{user.lower()}_"):
+                    item_user = user
+                if user and item_user.lower() != user.lower():
+                    continue
+                _append_drive_item(item, item_user, root_id, is_root_flat=True)
 
         if found_user_folders:
             with self.lock:
@@ -3437,6 +3581,8 @@ class AppState:
         output_root: Path,
         user: str | None = None,
         remote_dest: str | None = None,
+        *,
+        expected_files_by_user: dict[str, set[str]] | None = None,
     ) -> tuple[list[dict], int]:
         scan_target = remote_dest or target
         remote_name = scan_target.split(":", 1)[0]
@@ -3456,6 +3602,7 @@ class AppState:
                         target,
                         output_root,
                         user=user,
+                        expected_files_by_user=expected_files_by_user,
                     )
                 except Exception as exc:
                     self.add_log(
@@ -3617,7 +3764,220 @@ class AppState:
             self.mark_dirty()
             self.cloud_sync_lock.release()
 
-    def sync_to_cloud(self, user: str | None = None, trigger: str = "auto") -> dict:
+    @staticmethod
+    def _pending_local_bytes(output_root: Path, exclude_users: set[str], flat: bool) -> int:
+        """Sum pending local media bytes outside currently active download directories."""
+        total = 0
+        if not output_root.is_dir():
+            return 0
+        excluded_lower = {u.lower() for u in exclude_users if u}
+        try:
+            for path in output_root.rglob("*"):
+                if not path.is_file() or path.suffix.lower() in {".part", ".tmp"}:
+                    continue
+                if excluded_lower:
+                    if flat:
+                        if any(path.name.lower().startswith(f"{ex}_") for ex in excluded_lower):
+                            continue
+                    else:
+                        rel_parts = path.relative_to(output_root).parts
+                        if rel_parts and rel_parts[0].lower() in excluded_lower:
+                            continue
+                try:
+                    total += path.stat().st_size
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return total
+
+    def _should_flush_mid_round_locked(self) -> bool:
+        """Return True when pending local bytes or low free disk warrant an early batch sync."""
+        if not bool(self.settings.get("cloudSyncDeleteLocal", True)):
+            return False
+        output_root = Path(self.settings["output"]).resolve()
+        try:
+            if output_root.exists() and shutil.disk_usage(str(output_root)).free < CLOUD_FREE_SPACE_FLOOR_BYTES:
+                return True
+        except OSError:
+            pass
+        active_users = {it["user"] for it in self.queue if it.get("status") == "active"}
+        flat = self.settings.get("layout") == "flat"
+        return self._pending_local_bytes(output_root, active_users, flat) >= CLOUD_BATCH_BYTES_THRESHOLD
+
+    def _dispatch_pending_cloud_sync_locked(self) -> None:
+        """Start the background batch cloud-sync worker if not already active."""
+        if self._cloud_dispatch_active or self.cloud_syncing or not self._pending_cloud_users:
+            return
+        self._cloud_dispatch_active = True
+        threading.Thread(
+            target=self._run_pending_cloud_sync_loop,
+            daemon=True,
+        ).start()
+
+    def _enqueue_auto_cloud_sync(self, user: str) -> None:
+        """Coalesce auto cloud syncs across multi-account rounds while protecting disk space."""
+        with self.lock:
+            if not self.settings.get("cloudSyncEnabled"):
+                return
+            clean_user = user.lstrip("@")
+            if clean_user:
+                self._pending_cloud_users.add(clean_user)
+            if self.cloud_syncing or self._cloud_dispatch_active:
+                return
+            has_more_work = any(
+                it.get("status") in {"active", "waiting"} for it in self.queue
+            )
+            if not has_more_work:
+                self._dispatch_pending_cloud_sync_locked()
+                return
+            if self._should_flush_mid_round_locked():
+                self.add_log(
+                    "info",
+                    "[cloud-sync] 本地待传文件较多或磁盘空间偏紧，提前执行阶段性合并同步",
+                )
+                self._dispatch_pending_cloud_sync_locked()
+
+    def _run_pending_cloud_sync_loop(self) -> None:
+        """Drain accumulated pending auto-sync users in batched rclone runs."""
+        try:
+            while not self.stop.is_set():
+                with self.lock:
+                    if not self.settings.get("cloudSyncEnabled") or not self._pending_cloud_users:
+                        self._cloud_dispatch_active = False
+                        return
+                    pending = sorted(self._pending_cloud_users)
+                    self._pending_cloud_users.clear()
+                    active_users = sorted(
+                        it["user"] for it in self.queue if it.get("status") == "active"
+                    )
+                    active_lower = {u.lower() for u in active_users}
+                    flat = self.settings.get("layout") == "flat"
+                    output_root = Path(self.settings["output"]).resolve()
+
+                sync_user: str | None = None
+                if len(pending) == 1:
+                    only_user = pending[0]
+                    if flat:
+                        sync_user = only_user if not active_users else None
+                    else:
+                        other_pending_dirs = False
+                        if output_root.is_dir():
+                            try:
+                                for child in output_root.iterdir():
+                                    if (
+                                        child.is_dir()
+                                        and child.name.lower() != only_user.lower()
+                                        and child.name.lower() not in active_lower
+                                        and USER_RE.fullmatch(child.name)
+                                        and count_files(child) > 0
+                                    ):
+                                        other_pending_dirs = True
+                                        break
+                            except OSError:
+                                pass
+                        if not other_pending_dirs:
+                            sync_user = only_user
+
+                self.sync_to_cloud(
+                    user=sync_user,
+                    trigger="auto",
+                    exclude_users=active_users if sync_user is None else None,
+                )
+
+                with self.lock:
+                    if not self._pending_cloud_users:
+                        self._cloud_dispatch_active = False
+                        return
+                    has_more = any(
+                        it.get("status") in {"active", "waiting"} for it in self.queue
+                    )
+                    if has_more and not self._should_flush_mid_round_locked():
+                        self._cloud_dispatch_active = False
+                        return
+        finally:
+            with self.lock:
+                self._cloud_dispatch_active = False
+
+    def _build_rclone_sync_cmd(
+        self,
+        rclone_bin: str,
+        action: str,
+        local_src: Path,
+        remote_dest: str,
+        target: str,
+        *,
+        flat: bool,
+        delete_local: bool,
+        user_filter: str | None,
+        is_drive: bool,
+        drive_root_folder_id: str = "",
+        exclude_users: list[str] | None = None,
+    ) -> tuple[list[str], bool]:
+        """Build an rclone copy/move command with memory-bounded tuning and optional root ID override."""
+        remote_name = target.split(":", 1)[0]
+        target_clean = target.rstrip("/")
+        dest_clean = remote_dest.rstrip("/")
+        effective_dest = remote_dest
+        used_root_override = False
+
+        if is_drive and drive_root_folder_id and drive_root_folder_id != "root":
+            if dest_clean == target_clean:
+                effective_dest = f"{remote_name}:"
+                used_root_override = True
+            elif dest_clean.startswith(target_clean + "/"):
+                rel_dest = dest_clean[len(target_clean) + 1:].lstrip("/")
+                effective_dest = f"{remote_name}:{rel_dest}"
+                used_root_override = True
+
+        cmd = [
+            rclone_bin,
+            action,
+            str(local_src),
+            effective_dest,
+            "--config", str(RCLONE_CONFIG_FILE),
+        ]
+        if used_root_override:
+            cmd.extend(["--drive-root-folder-id", drive_root_folder_id])
+        cmd.extend([
+            "--fast-list",
+            "--transfers", str(RCLONE_TRANSFERS),
+            "--buffer-size", RCLONE_BUFFER_SIZE,
+        ])
+        if is_drive:
+            cmd.extend(["--drive-chunk-size", RCLONE_DRIVE_CHUNK_SIZE])
+
+        if user_filter:
+            cmd.extend([
+                "--filter", "- *.part",
+                "--filter", "- *.tmp",
+                "--filter", f"+ {user_filter}",
+                "--filter", "- *",
+            ])
+        else:
+            cmd.extend(["--exclude", "*.part", "--exclude", "*.tmp"])
+            for ex_user in exclude_users or ():
+                clean_ex = str(ex_user or "").strip().lstrip("@")
+                if not clean_ex:
+                    continue
+                if flat:
+                    cmd.extend(["--exclude", f"{clean_ex}_*"])
+                else:
+                    cmd.extend(["--exclude", f"{clean_ex}/**", "--exclude", f"{clean_ex}/"])
+
+        if delete_local and not user_filter:
+            cmd.append("--delete-empty-src-dirs")
+        if delete_local:
+            cmd.append("--checksum")
+        cmd.extend(["--stats=5s", "-v"])
+        return cmd, used_root_override
+
+    def sync_to_cloud(
+        self,
+        user: str | None = None,
+        trigger: str = "auto",
+        exclude_users: list[str] | None = None,
+    ) -> dict:
         if trigger == "manual":
             if not self.cloud_sync_lock.acquire(blocking=False):
                 return {"ok": False, "busy": True, "error": "云盘同步正在进行中，请稍候"}
@@ -3640,12 +4000,32 @@ class AppState:
                 self.add_log("error", f"[cloud-sync] {err}", user=user)
                 return {"ok": False, "error": err}
 
-            rc = self.probe_rclone(force=True)
+            need_probe = (
+                not self._rclone_info.get("configured")
+                or self._rclone_conf_mtime() != self._rclone_conf_mtime_ns
+            )
+            rc = self.probe_rclone(force=need_probe)
             with self.lock:
                 target = sanitize_cloud_target(self.settings.get("cloudSyncTarget"))
                 delete_local = bool(self.settings.get("cloudSyncDeleteLocal", True))
                 flat = self.settings.get("layout") == "flat"
                 output_root = Path(self.settings["output"]).resolve()
+                active_queue_users = [
+                    it["user"] for it in self.queue if it.get("status") == "active"
+                ]
+
+            if exclude_users is None and user is None:
+                exclude_users = active_queue_users
+            excluded_list = sorted({u.lstrip("@") for u in (exclude_users or []) if u})
+            excluded_lower = {u.lower() for u in excluded_list}
+            if user is None:
+                with self.lock:
+                    self._pending_cloud_users = {
+                        u for u in self._pending_cloud_users if u.lower() in excluded_lower
+                    }
+            else:
+                with self.lock:
+                    self._pending_cloud_users.discard(user.lstrip("@"))
 
             remote_name = target.split(":", 1)[0]
             if remote_name not in rc["remotes"]:
@@ -3677,10 +4057,18 @@ class AppState:
                         if is_user_media_file(p, user, flat=True)
                     ]
                 else:
-                    pending_files = [
-                        p for p in local_src.rglob("*")
-                        if p.is_file() and p.suffix.lower() not in {".part", ".tmp"}
-                    ]
+                    for p in local_src.rglob("*"):
+                        if not p.is_file() or p.suffix.lower() in {".part", ".tmp"}:
+                            continue
+                        if user is None and excluded_lower:
+                            if flat:
+                                if any(p.name.lower().startswith(f"{ex}_") for ex in excluded_lower):
+                                    continue
+                            else:
+                                rel_parts = p.relative_to(output_root).parts
+                                if rel_parts and rel_parts[0].lower() in excluded_lower:
+                                    continue
+                        pending_files.append(p)
 
             if not pending_files:
                 if trigger != "manual":
@@ -3728,67 +4116,114 @@ class AppState:
                     "target": remote_dest,
                 }
 
-            try:
+            files_by_user: dict[str, list[Path]] = {}
+            expected_files_by_user: dict[str, set[str]] = {}
+            for p in pending_files:
                 if user and not flat:
-                    xdl.backfill_directory(local_src, user)
+                    u_key = user
+                elif flat:
+                    parsed_p = xdl.parse_media_name(p.name, user)
+                    u_key = parsed_p["user"] if parsed_p else (user or "")
                 else:
-                    xdl.backfill_output(output_root)
+                    rel_parts = p.relative_to(output_root).parts
+                    u_key = (
+                        rel_parts[0]
+                        if len(rel_parts) >= 2 and USER_RE.fullmatch(rel_parts[0])
+                        else ""
+                    )
+                files_by_user.setdefault(u_key, []).append(p)
+                expected_files_by_user.setdefault("" if flat else u_key, set()).add(p.name)
+
+            try:
+                if flat:
+                    xdl.backfill_directory(output_root, user)
+                else:
+                    for u_key in files_by_user:
+                        if u_key:
+                            xdl.backfill_directory(output_root / u_key, u_key)
             except Exception:
                 pass
 
             try:
-                thumb_ready = xdl.ensure_thumbs_for_paths(pending_files, username=user)
+                thumb_ready = 0
+                for u_key, u_paths in files_by_user.items():
+                    thumb_ready += xdl.ensure_thumbs_for_paths(u_paths, username=u_key or None)
                 if thumb_ready:
                     self.add_log("info", f"[thumbs] 已为 {thumb_ready} 个待同步媒体生成本地微缩略图", user=user)
             except Exception as exc:
                 self.add_log("warn", f"[thumbs] 同步前生成微缩略图异常: {exc}", user=user)
 
+            remote_meta = self._get_rclone_remote_meta(remote_name)
+            is_drive = remote_meta["is_drive"]
+            if not is_drive and not RCLONE_CONFIG_FILE.is_file():
+                is_drive = bool(self._read_gdrive_access_token(remote_name, rclone_bin, force_refresh=False))
+
+            drive_root_override = ""
+            if is_drive and not remote_meta["root_folder_id"] and ":" in target and target.split(":", 1)[1].strip("/"):
+                with self.lock:
+                    if self.cloud_folder_url and self.cloud_folder_target == target:
+                        drive_root_override = _extract_drive_folder_id(self.cloud_folder_url)
+                if not drive_root_override:
+                    try:
+                        drive_root_override = self._resolve_drive_root_folder_id(
+                            remote_name, rclone_bin, target, _allow_rclone_fallback=False
+                        )
+                    except Exception:
+                        drive_root_override = ""
+
             action = "move" if delete_local else "copy"
+            user_count = len([u for u in files_by_user if u])
+            scope_hint = f"（合并 {user_count} 个账号）" if user is None and user_count > 1 else ""
             self.add_log(
                 "info",
-                f"[cloud-sync] 开始将 {len(pending_files)} 个文件上传至 {remote_dest}（{'上传后释放本地' if delete_local else '保留本地副本'}）",
+                f"[cloud-sync] 开始将 {len(pending_files)} 个文件上传至 {remote_dest}{scope_hint}（{'上传后释放本地' if delete_local else '保留本地副本'}）",
                 user=user,
             )
-            cmd = [
-                rclone_bin,
-                action,
-                str(local_src),
-                remote_dest,
-                "--config", str(RCLONE_CONFIG_FILE),
-            ]
-            if user_filter:
-                cmd.extend([
-                    "--filter", "- *.part",
-                    "--filter", "- *.tmp",
-                    "--filter", f"+ {user_filter}",
-                    "--filter", "- *",
-                ])
-            else:
-                cmd.extend(["--exclude", "*.part", "--exclude", "*.tmp"])
-            if delete_local and not user_filter:
-                cmd.append("--delete-empty-src-dirs")
-            cmd.extend(["--checksum", "--stats=5s", "-v"])
 
-            lines: list[str] = []
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-            )
-            if proc.stdout:
-                for line in proc.stdout:
-                    cleaned = clean_line(line)
-                    if cleaned:
-                        lines.append(cleaned)
-                        if len(lines) > 200:
-                            lines = lines[-120:]
-                        lvl = "error" if ("error" in cleaned.lower() or "failed" in cleaned.lower()) else "info"
-                        self.add_log(lvl, f"[cloud-sync] {cleaned}", user=user)
-            rc_code = proc.wait()
+            def _run_rclone_once(root_override_id: str) -> tuple[int, list[str], bool]:
+                cmd, used_override = self._build_rclone_sync_cmd(
+                    rclone_bin,
+                    action,
+                    local_src,
+                    remote_dest,
+                    target,
+                    flat=flat,
+                    delete_local=delete_local,
+                    user_filter=user_filter,
+                    is_drive=is_drive,
+                    drive_root_folder_id=root_override_id,
+                    exclude_users=excluded_list if user is None else None,
+                )
+                captured_lines: list[str] = []
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+                if proc.stdout:
+                    for line in proc.stdout:
+                        cleaned = clean_line(line)
+                        if cleaned:
+                            captured_lines.append(cleaned)
+                            if len(captured_lines) > 200:
+                                captured_lines = captured_lines[-120:]
+                            lvl = "error" if ("error" in cleaned.lower() or "failed" in cleaned.lower()) else "info"
+                            self.add_log(lvl, f"[cloud-sync] {cleaned}", user=user)
+                return proc.wait(), captured_lines, used_override
+
+            rc_code, lines, used_root_override = _run_rclone_once(drive_root_override)
+            if rc_code != 0 and used_root_override:
+                joined_err = "\n".join(lines).lower()
+                if "not found" in joined_err or "404" in joined_err:
+                    with self.lock:
+                        self.cloud_folder_url = ""
+                        self.cloud_folder_target = ""
+                    rc_code, lines, used_root_override = _run_rclone_once("")
+
             if rc_code != 0:
                 err = clean_line(lines[-1]) if lines else f"rclone 退出码 {rc_code}"
                 self.cloud_last_sync = {
@@ -3810,16 +4245,25 @@ class AppState:
                     pass
 
             folder_url = ""
-            try:
-                folder_url = self._resolve_root_folder_url(rclone_bin, target, force=False)
-            except Exception as exc:
-                self.add_log("warn", f"[cloud-sync] 读取云端目录链接失败: {exc}", user=user)
+            if used_root_override:
+                with self.lock:
+                    folder_url = self.cloud_folder_url
+            if not folder_url:
+                try:
+                    folder_url = self._resolve_root_folder_url(rclone_bin, target, force=False)
+                except Exception as exc:
+                    self.add_log("warn", f"[cloud-sync] 读取云端目录链接失败: {exc}", user=user)
 
             entries = []
             updated = 0
             try:
                 entries, updated = self._reconcile_cloud_index(
-                    rclone_bin, target, output_root, user=user, remote_dest=remote_dest
+                    rclone_bin,
+                    target,
+                    output_root,
+                    user=user,
+                    remote_dest=remote_dest,
+                    expected_files_by_user=expected_files_by_user,
                 )
             except Exception as exc:
                 self.add_log("warn", f"[cloud-sync] 读取云端文件 ID 失败: {exc}", user=user)
@@ -3859,6 +4303,18 @@ class AppState:
             self.cloud_syncing = False
             self.mark_dirty()
             self.cloud_sync_lock.release()
+            if not self.stop.is_set():
+                with self.lock:
+                    if (
+                        self.settings.get("cloudSyncEnabled")
+                        and self._pending_cloud_users
+                        and not self._cloud_dispatch_active
+                    ):
+                        has_more = any(
+                            it.get("status") in {"active", "waiting"} for it in self.queue
+                        )
+                        if not has_more or self._should_flush_mid_round_locked():
+                            self._dispatch_pending_cloud_sync_locked()
 
     def _read_gdrive_access_token(
         self,
