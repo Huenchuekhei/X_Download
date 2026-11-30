@@ -23,8 +23,10 @@ const DEFAULTS = {
   cloudSyncTarget: "gdrive:X_Download",
 };
 
-const DONE_PAGE_SIZE = 240;
+const MEDIA_PAGE_SIZE = 240;
 const MAX_LOCAL_LOGS = 2000;
+const RING_C_SM = 2 * Math.PI * 14; // 87.9646
+const RING_C_LG = 2 * Math.PI * 36; // 226.1947
 
 const REASONS = {
   timeout: { label: "连接超时", hint: "CDN 响应超时，重试通常能成功", retryable: true },
@@ -50,14 +52,62 @@ const LOG_LVL_LABEL = {
   info: "信息",
 };
 
+const SORT_TIME_BADGE = {
+  created: "按创建时间",
+  modified: "按修改时间",
+  tweet: "按推文时间",
+  size: "按创建时间",
+};
+
 const ICON_TWEET = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4l-8.5 8.5"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>';
 const ICON_LOGS = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>';
 const ICON_ZIP = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
 const ICON_DRIVE = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 12-3.5 6h-7L5 15 12 3z"/><path d="M5 15h14"/></svg>';
+const ICON_TRASH = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
+const ICON_FOLDER = '<svg class="folder-icon-svg" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h4.2l2 2H19a2 2 0 0 1 2 2v1H3V6z" fill="#0b57d0" opacity="0.82"/><rect x="3" y="8" width="18" height="11" rx="2" fill="#448aff" opacity="0.92"/></svg>';
+const ICON_VIDEO_PLACEHOLDER = '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><polygon points="10 9.5 16 12 10 14.5 10 9.5" fill="currentColor" stroke="none"/></svg>';
+const ICON_IMAGE_PLACEHOLDER = '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
 const ICON_COPY = '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>';
 const ICON_CHECK = '<polyline points="20 6 9 17 4 12"/>';
 
 const state = {
+  nav: "home", // home | videos | downloads | settings
+  theme: document.documentElement.dataset.theme === "dark" ? "dark" : "light",
+
+  // Home (Folders & Drill-Down)
+  folders: [],
+  foldersLoaded: false,
+  foldersLoading: false,
+  homeSortBy: "updated",
+  homeSortDir: "desc",
+  homeViewMode: "grid",
+  homeSearch: "",
+  activeFolder: null,
+  folderRows: [],
+  folderTotal: 0,
+  folderHasMore: false,
+  folderLoading: false,
+  folderKind: "all",
+  folderDateRange: "all",
+  folderSortBy: "created",
+  folderSortDir: "desc",
+  folderSearch: "",
+
+  // Videos View
+  videosRows: [],
+  videosTotal: 0,
+  videosHasMore: false,
+  videosLoaded: false,
+  videosLoading: false,
+  videosSortBy: "created",
+  videosSortDir: "desc",
+  videosDateRange: "all",
+  videosUser: "",
+  videosStorage: "all",
+  videosViewMode: "grid",
+  videosSearch: "",
+
+  // Downloads & Settings
   inputMode: "accounts",
   queue: [],
   filter: "all",
@@ -73,23 +123,13 @@ const state = {
   env: {},
   sortKey: null,
   sortDir: 1,
-  view: "accounts",
-  mobileTab: "queue",
+  view: "accounts", // accounts | logs | failed
   failures: [],
   failedFilter: "all",
   failedSearch: "",
   failedSelected: new Set(),
   failedSortKey: null,
   failedSortDir: 1,
-  doneRows: [],
-  doneTotals: { all: 0, images: 0, videos: 0, local: 0, cloud: 0 },
-  doneFilter: "all",
-  doneStorage: "all",
-  doneViewMode: "grid",
-  doneSearch: "",
-  doneLoaded: false,
-  doneHasMore: false,
-  doneLoading: false,
   logs: [],
   logSeq: 0,
   logLevel: "all",
@@ -104,6 +144,8 @@ const state = {
 const $ = (id) => document.getElementById(id);
 
 const els = {
+  globalSearch: $("global-search"),
+  btnGlobalSearchClear: $("btn-global-search-clear"),
   quickForm: $("quick-form"),
   cmdInput: $("cmd-input"),
   pasteInput: $("paste-input"),
@@ -155,7 +197,9 @@ const els = {
   cloudSyncSummary: $("cloud-sync-summary"),
   cmdPreview: $("cmd-preview-text"),
   closeModal: $("close-modal"),
+  trafficModal: $("traffic-modal"),
   mediaModal: $("media-modal"),
+  trashModal: $("trash-modal"),
   drawer: $("drawer"),
   drawerBackdrop: $("drawer-backdrop"),
   drawerTitle: $("drawer-title"),
@@ -189,12 +233,31 @@ let drawerId = null;
 let drawerHistory = null;
 let drawerHistoryOpen = false;
 let currentMediaPreview = null;
+let pendingTrashRow = null;
 let dragId = null;
 let quitReturnFocus = null;
+let trafficReturnFocus = null;
 let mediaReturnFocus = null;
+let trashReturnFocus = null;
 let drawerReturnFocus = null;
 
-/* ---------- API helpers ---------- */
+/* ---------- Theme Management ---------- */
+
+function applyTheme(theme) {
+  const next = theme === "dark" ? "dark" : "light";
+  state.theme = next;
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("xdl_theme", next); } catch {}
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", next === "dark" ? "#131416" : "#f8fafd");
+  const btn = $("btn-theme-toggle");
+  if (btn) {
+    btn.title = next === "dark" ? "切换到浅色主题" : "切换到深色主题";
+    btn.setAttribute("aria-label", btn.title);
+  }
+}
+
+/* ---------- API Helpers ---------- */
 
 async function api(path, body) {
   const response = await fetch(path, {
@@ -207,10 +270,7 @@ async function api(path, body) {
   try { data = await response.json(); } catch {}
   if (response.status === 401) {
     stopPolling();
-    if (envTimer) {
-      clearTimeout(envTimer);
-      envTimer = null;
-    }
+    if (envTimer) { clearTimeout(envTimer); envTimer = null; }
     if (!window.location.pathname.startsWith("/login")) {
       window.location.replace("/login?expired=1");
     }
@@ -254,7 +314,7 @@ async function refreshFromServer() {
     const wasSyncing = Boolean(state.env?.cloudSync?.syncing);
     const wasRunning = state.running;
     applyServerState(data);
-    if (data && (data.logSeq > state.logSeq || state.view === "logs")) {
+    if (data && (data.logSeq > state.logSeq || (state.nav === "downloads" && state.view === "logs"))) {
       await fetchLogs();
     }
     const nowSyncing = Boolean(data?.env?.cloudSync?.syncing);
@@ -266,13 +326,11 @@ async function refreshFromServer() {
       || (wasRunning && !data.running)
       || nowStoreMedia !== prevStoreMedia
     ) {
-      loadCompleted(true);
+      refreshActiveMediaViews();
     }
     if (wasSyncing && !nowSyncing) {
       const last = data?.env?.cloudSync?.lastSync;
-      if (last && last.status === "ok") {
-        toast(last.summary || "Google Drive 同步已完成", "ok");
-      }
+      if (last && last.status === "ok") toast(last.summary || "Google Drive 同步已完成", "ok");
     }
     if (wasThumbBackfilling && !nowThumbBackfilling) {
       toast("本地微缩略图缓存已补全", "ok");
@@ -282,6 +340,12 @@ async function refreshFromServer() {
   } finally {
     pollBusy = false;
   }
+}
+
+function refreshActiveMediaViews() {
+  loadFolders(true);
+  if (state.activeFolder) loadFolderMedia(true);
+  if (state.nav === "videos" || state.videosLoaded) loadVideos(true);
 }
 
 function scheduleEnvRefresh() {
@@ -315,6 +379,7 @@ function applyServerState(data) {
   state.roundSummary = data.roundSummary || null;
   state.elapsedBase = Number(data.elapsedMs) || 0;
   state.env = data.env || {};
+
   document.body.classList.toggle("is-cloud", Boolean(state.env.cloudMode));
   const authEnabled = Boolean(state.env.auth && state.env.auth.enabled);
   document.body.classList.toggle("is-auth", authEnabled);
@@ -334,16 +399,15 @@ function applyServerState(data) {
 
   render();
   renderEnvChips();
+  renderTrafficRing(state.env.traffic);
+  renderSidebarStorage();
   renderClock();
   scheduleEnvRefresh();
 
-  if (Number(data.logSeq) > prevLogSeq && state.view !== "logs") {
+  if (Number(data.logSeq) > prevLogSeq && !(state.nav === "downloads" && state.view === "logs")) {
     state.logUnread = true;
-    updateMobileBadges();
   }
-  if (Number(data.logSeq) > state.logSeq) {
-    fetchLogs();
-  }
+  if (Number(data.logSeq) > state.logSeq) fetchLogs();
 
   const syncing = Boolean(state.env?.cloudSync?.syncing);
   const thumbBackfilling = Boolean(state.env?.thumbs?.backfilling);
@@ -377,6 +441,12 @@ function formatDuration(seconds) {
   return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+function formatDurationMs(ms) {
+  const val = Number(ms) || 0;
+  if (val <= 0) return "";
+  return formatDuration(Math.round(val / 1000));
+}
+
 function effectiveMaxDuration(settings = state.settings) {
   if (settings.mediaType === "images" || !settings.durationFilterEnabled) return 0;
   return clampInt(Number(settings.maxVideoDuration), 5, 7200, 60);
@@ -394,7 +464,7 @@ function describeFilter(settings = state.settings) {
 
 function formatBytes(bytes) {
   const value = Number(bytes) || 0;
-  if (value <= 0) return "—";
+  if (value <= 0) return "0 B";
   if (value < 1024) return `${value} B`;
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
   if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`;
@@ -411,15 +481,828 @@ function shortWhen(stamp) {
   return text === "—" ? "—" : text.slice(5);
 }
 
-function isVideoFile(name) {
-  return /\.(mp4|webm|m4v|mov)$/i.test(String(name || ""));
+function isVideoRow(row) {
+  if (!row) return false;
+  if (String(row.mimeType || "").startsWith("video/")) return true;
+  return /\.(mp4|webm|m4v|mov)$/i.test(String(row.filename || ""));
 }
 
-function mediaFileUrl(user, filename, download = false) {
-  return `/api/media/file?user=${encodeURIComponent(user)}&filename=${encodeURIComponent(filename)}${download ? "&download=1" : ""}`;
+function mediaStreamUrl(row) {
+  if (!row) return "";
+  if (row.streamUrl) return row.streamUrl;
+  if (row.key) return `/api/media/file?key=${encodeURIComponent(row.key)}`;
+  return `/api/media/file?user=${encodeURIComponent(row.username || "")}&filename=${encodeURIComponent(row.filename || "")}`;
 }
 
-/* ---------- Parsing & Quick Import ---------- */
+function mediaDownloadUrl(row) {
+  if (!row) return "";
+  if (row.downloadUrl) return row.downloadUrl;
+  if (row.key) return `/api/media/file?key=${encodeURIComponent(row.key)}&download=1`;
+  return `/api/media/file?user=${encodeURIComponent(row.username || "")}&filename=${encodeURIComponent(row.filename || "")}&download=1`;
+}
+
+function rowTimestamp(row, sortBy) {
+  if (!row) return "";
+  if (sortBy === "modified") return row.modifiedAt || row.downloadedAt || "";
+  if (sortBy === "tweet") return row.tweetAt || row.downloadedAt || "";
+  return row.createdAt || row.downloadedAt || "";
+}
+
+function findMediaRowByKeyOrFile(key, user, filename) {
+  const pools = [state.folderRows, state.videosRows];
+  for (const list of pools) {
+    const found = list.find((r) => (key && r.key === key) || (r.username === user && r.filename === filename));
+    if (found) return found;
+  }
+  return null;
+}
+
+/* ---------- Navigation & Global Search ---------- */
+
+const mqTablet = window.matchMedia("(min-width: 640px) and (max-width: 1023px)");
+
+function syncSidebarInert() {
+  const sidebar = $("app-sidebar");
+  if (!sidebar) return;
+  sidebar.inert = mqTablet.matches && !document.body.classList.contains("sidebar-open");
+}
+
+function openSidebarDrawer() {
+  if (!mqTablet.matches) return;
+  document.body.classList.add("sidebar-open");
+  $("sidebar-backdrop")?.classList.remove("hidden");
+  $("btn-sidebar-toggle")?.setAttribute("aria-expanded", "true");
+  syncSidebarInert();
+  $("btn-sidebar-close")?.focus();
+}
+
+function closeSidebarDrawer() {
+  const wasOpen = document.body.classList.contains("sidebar-open");
+  document.body.classList.remove("sidebar-open");
+  $("sidebar-backdrop")?.classList.add("hidden");
+  $("btn-sidebar-toggle")?.setAttribute("aria-expanded", "false");
+  syncSidebarInert();
+  if (wasOpen && mqTablet.matches) $("btn-sidebar-toggle")?.focus();
+}
+
+function syncGlobalSearchForContext() {
+  if (!els.globalSearch) return;
+  let val = "";
+  let placeholder = "在云盘中搜索博主、视频或任务 ( / )";
+  if (state.nav === "home") {
+    if (state.activeFolder) {
+      val = state.folderSearch;
+      placeholder = `在 @${state.activeFolder} 中搜索文件 ( / )`;
+    } else {
+      val = state.homeSearch;
+      placeholder = "搜索博主文件夹 @username ( / )";
+    }
+  } else if (state.nav === "videos") {
+    val = state.videosSearch;
+    placeholder = "搜索视频文件名或 @博主 ( / )";
+  } else if (state.nav === "downloads") {
+    if (state.view === "logs") {
+      val = state.logSearch;
+      placeholder = "搜索实时日志关键字 ( / )";
+    } else if (state.view === "failed") {
+      val = state.failedSearch;
+      placeholder = "搜索失败队列文件 ( / )";
+    } else {
+      val = state.search;
+      placeholder = "搜索下载队列博主 ( / )";
+    }
+  } else {
+    placeholder = "搜索设置或按 / 快速搜索 ( / )";
+  }
+  els.globalSearch.value = val;
+  els.globalSearch.placeholder = placeholder;
+  els.btnGlobalSearchClear?.classList.toggle("hidden", !val);
+}
+
+function setNav(nav) {
+  const target = ["home", "videos", "downloads", "settings"].includes(nav) ? nav : "home";
+  state.nav = target;
+  document.body.dataset.nav = target;
+  document.body.dataset.mobileTab = target;
+
+  ["home", "videos", "downloads", "settings"].forEach((k) => {
+    $(`section-${k}`)?.classList.toggle("hidden", k !== target);
+  });
+
+  document.querySelectorAll(".nav-pill[data-nav]").forEach((btn) => {
+    const active = btn.dataset.nav === target;
+    btn.classList.toggle("active", active);
+    if (active) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
+  });
+
+  document.querySelectorAll(".mob-btn[data-nav]").forEach((btn) => {
+    const active = btn.dataset.nav === target;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+
+  closeSidebarDrawer();
+  syncGlobalSearchForContext();
+
+  if (target === "home") {
+    if (!state.foldersLoaded) loadFolders(true);
+    if (state.activeFolder) loadFolderMedia(true);
+  } else if (target === "videos") {
+    if (!state.videosLoaded) loadVideos(true);
+  } else if (target === "downloads") {
+    if (state.view === "logs") {
+      state.logUnread = false;
+      fetchLogs().then(renderLogs);
+    }
+    render();
+  }
+}
+
+function updateNavBadges() {
+  const homeBadge = $("nav-badge-home");
+  if (homeBadge) homeBadge.textContent = String(state.folders.length || 0);
+
+  const videosTotal = Number(state.videosTotal || state.env?.store?.videos || 0);
+  const videosBadge = $("nav-badge-videos");
+  if (videosBadge) videosBadge.textContent = String(videosTotal);
+
+  const mobVideosBadge = $("mob-videos-badge");
+  if (mobVideosBadge) {
+    mobVideosBadge.textContent = videosTotal > 999 ? "999+" : String(videosTotal);
+    mobVideosBadge.classList.toggle("hidden", videosTotal === 0);
+  }
+
+  const dlBadge = $("nav-badge-downloads");
+  if (dlBadge) dlBadge.textContent = String(state.queue.length);
+
+  const qBadge = $("mob-queue-badge");
+  if (qBadge) {
+    qBadge.textContent = String(state.queue.length);
+    qBadge.classList.toggle("hidden", state.queue.length === 0);
+  }
+
+  const hasFilterOrCloud = Boolean(describeFilter(state.settings)) || Boolean(state.settings.cloudSyncEnabled);
+  $("nav-badge-settings")?.classList.toggle("hidden", !hasFilterOrCloud);
+  $("mob-filter-dot")?.classList.toggle("hidden", !hasFilterOrCloud);
+}
+
+/* ---------- Flexus Server Traffic Ring & Calibration Modal ---------- */
+
+function renderTrafficRing(trafficData) {
+  const t = trafficData || {};
+  const quotaGb = Number(t.quotaGb ?? state.settings.trafficQuotaGb) || 1024;
+  const quotaBytes = Number(t.quotaBytes) || quotaGb * 1024 * 1024 * 1024;
+  const usedBytes = Number(t.usedBytes) || 0;
+  const pct = Number.isFinite(Number(t.percent))
+    ? Number(t.percent)
+    : (quotaBytes > 0 ? Math.round((usedBytes * 1000) / quotaBytes) / 10 : 0);
+  const clamped = Math.max(0, Math.min(100, pct));
+  const level = pct >= 90 ? "bad" : pct >= 70 ? "warn" : "ok";
+
+  const smArc = $("traffic-ring-arc");
+  if (smArc) {
+    smArc.style.strokeDashoffset = String(RING_C_SM * (1 - clamped / 100));
+    smArc.dataset.level = level;
+  }
+  const smPct = $("traffic-ring-pct");
+  if (smPct) smPct.textContent = `${Math.round(pct)}%`;
+
+  const lgArc = $("traffic-modal-arc");
+  if (lgArc) {
+    lgArc.style.strokeDashoffset = String(RING_C_LG * (1 - clamped / 100));
+    lgArc.dataset.level = level;
+  }
+  const lgPct = $("traffic-modal-pct");
+  if (lgPct) lgPct.textContent = `${pct.toFixed(1)}%`;
+
+  const usageText = `${formatBytes(usedBytes)} / ${quotaGb} GB (${pct.toFixed(1)}%)`;
+  const periodText = t.periodStart && t.nextReset ? `${t.periodStart} ~ ${t.nextReset}` : "当前自然月周期";
+  if ($("traffic-modal-usage")) $("traffic-modal-usage").textContent = usageText;
+  if ($("traffic-modal-period")) $("traffic-modal-period").textContent = `计费周期：${periodText}`;
+  if ($("traffic-modal-source")) {
+    $("traffic-modal-source").textContent = t.source === "proc_net_dev"
+      ? `采集源：Linux 网卡实时采集${t.iface ? ` (${t.iface})` : ""}`
+      : "采集源：代理流量统计";
+  }
+  if ($("traffic-modal-tx")) $("traffic-modal-tx").textContent = formatBytes(t.txBytes);
+  if ($("traffic-modal-rx")) $("traffic-modal-rx").textContent = formatBytes(t.rxBytes);
+  if ($("traffic-modal-stream")) $("traffic-modal-stream").textContent = formatBytes(t.appStreamBytes);
+
+  if ($("settings-traffic-summary")) $("settings-traffic-summary").textContent = usageText;
+  if ($("settings-traffic-period")) $("settings-traffic-period").textContent = `周期：${periodText}`;
+}
+
+async function openTrafficModal() {
+  if (els.trafficModal?.classList.contains("hidden")) trafficReturnFocus = document.activeElement;
+  let t = state.env?.traffic || {};
+  try {
+    const res = await api("/api/traffic");
+    if (res && res.traffic) {
+      t = res.traffic;
+      if (!state.env) state.env = {};
+      state.env.traffic = t;
+    }
+  } catch {}
+  renderTrafficRing(t);
+  if ($("traffic-quota-gb")) $("traffic-quota-gb").value = String(t.quotaGb ?? state.settings.trafficQuotaGb ?? 1024);
+  if ($("traffic-calibrated-gb")) $("traffic-calibrated-gb").value = "";
+  if ($("traffic-direction")) $("traffic-direction").value = t.direction || state.settings.trafficDirection || "outbound";
+  if ($("traffic-reset-day")) $("traffic-reset-day").value = String(t.resetDay ?? state.settings.trafficResetDay ?? 1);
+  els.trafficModal?.classList.remove("hidden");
+  $("traffic-modal-close")?.focus();
+}
+
+function closeTrafficModal() {
+  const wasOpen = !els.trafficModal?.classList.contains("hidden");
+  const ret = trafficReturnFocus;
+  trafficReturnFocus = null;
+  els.trafficModal?.classList.add("hidden");
+  if (wasOpen) restoreFocus(ret);
+}
+
+/* ---------- Sidebar Storage & Cloud Refresh ---------- */
+
+function renderSidebarStorage() {
+  const cs = state.env?.cloudSync || {};
+  const quota = cs.quota || {};
+  const total = Number(quota.total ?? quota.limit) || 0;
+  const used = Number(quota.used ?? quota.usage ?? cs.verifiedBytes) || 0;
+  const driveFill = $("sidebar-drive-fill");
+  const driveLabel = $("sidebar-drive-label");
+  const driveLink = $("sidebar-drive-link");
+
+  if (driveLink) {
+    const url = String(cs.folderUrl || "");
+    driveLink.classList.toggle("hidden", !url);
+    if (url) driveLink.href = url;
+  }
+  if (driveFill && driveLabel) {
+    if (total > 0) {
+      const pct = Math.min(100, Math.round((used / total) * 100));
+      driveFill.style.width = `${pct}%`;
+      driveLabel.textContent = `${formatBytes(used)} / ${formatBytes(total)}`;
+    } else if (Number(cs.verifiedCount || 0) > 0 || Number(cs.verifiedBytes || 0) > 0) {
+      driveFill.style.width = "18%";
+      driveLabel.textContent = `已同步 ${cs.verifiedCount || 0} 项 · ${formatBytes(cs.verifiedBytes || 0)}`;
+    } else if (cs.targetConfigured) {
+      driveFill.style.width = "0%";
+      driveLabel.textContent = "已连接，点击刷新核对配额";
+    } else {
+      driveFill.style.width = "0%";
+      driveLabel.textContent = "Google Drive 未授权";
+    }
+  }
+
+  const st = state.env?.storage || {};
+  const diskFill = $("sidebar-disk-fill");
+  const diskLabel = $("sidebar-disk-label");
+  if (diskFill && diskLabel) {
+    if (st.totalBytes > 0) {
+      const pct = Math.min(100, Math.round(((st.totalBytes - st.freeBytes) / st.totalBytes) * 100));
+      diskFill.style.width = `${pct}%`;
+      diskLabel.textContent = `余 ${formatBytes(st.freeBytes)} / ${formatBytes(st.totalBytes)}`;
+    } else {
+      diskFill.style.width = "0%";
+      diskLabel.textContent = "—";
+    }
+  }
+}
+
+async function triggerCloudRefresh() {
+  const btns = ["btn-sidebar-refresh-cloud", "btn-top-sync-refresh", "btn-home-refresh", "btn-videos-refresh"]
+    .map((id) => $(id))
+    .filter(Boolean);
+  btns.forEach((b) => { b.disabled = true; });
+  try {
+    let res = null;
+    try {
+      res = await api("/api/cloud-sync/refresh", {});
+    } catch (err) {
+      if (String(err.message || "").includes("404")) {
+        res = await api("/api/cloud-sync/run", {});
+      } else {
+        throw err;
+      }
+    }
+    if (res && res.state) applyServerState(res.state);
+    startPolling();
+    toast("正在刷新 Google Drive 云端索引与配额…", "ok");
+    await refreshActiveMediaViews();
+  } catch (error) {
+    toast(error.message || "刷新云盘失败", "bad");
+  } finally {
+    btns.forEach((b) => { b.disabled = false; });
+  }
+}
+
+/* ---------- Shared Media Card & List Rendering ---------- */
+
+function mediaCardHtml(row, sortBy = "created") {
+  const user = row.username || "";
+  const filename = row.filename || "";
+  const tweetId = row.tweetId || "";
+  const key = row.key || "";
+  const isVideo = isVideoRow(row);
+  const localOk = Boolean(row.localExists);
+  const cloudUrl = row.cloudUrl || "";
+  const cloudFileId = row.cloudFileId || "";
+  const thumbUrl = row.thumbUrl || "";
+  const durStr = isVideo ? formatDurationMs(row.durationMs) : "";
+  const activeTime = shortWhen(rowTimestamp(row, sortBy));
+
+  let mediaHtml = "";
+  if (thumbUrl) {
+    mediaHtml = `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(filename)}" loading="lazy" decoding="async">`;
+  } else if (localOk && !isVideo) {
+    mediaHtml = `<img src="${escapeHtml(mediaStreamUrl(row))}" alt="${escapeHtml(filename)}" loading="lazy" decoding="async">`;
+  } else {
+    mediaHtml = `<div class="mcard-placeholder">${isVideo ? ICON_VIDEO_PLACEHOLDER : ICON_IMAGE_PLACEHOLDER}<span>${isVideo ? "视频" : "图片"}</span></div>`;
+  }
+
+  const playOverlay = isVideo
+    ? '<span class="mcard-play-overlay" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><polygon points="8 5 19 12 8 19 8 5"/></svg></span>'
+    : "";
+  const storageBadge = localOk
+    ? '<span class="mcard-badge is-local">本地</span>'
+    : (cloudFileId || cloudUrl ? '<span class="mcard-badge is-cloud">云端</span>' : "");
+  const durationBadge = durStr ? `<span class="mcard-duration">${escapeHtml(durStr)}</span>` : "";
+
+  return `<article class="mcard" data-key="${escapeHtml(key)}" data-user="${escapeHtml(user)}" data-file="${escapeHtml(filename)}">
+    <button class="mcard-thumb" data-mact="play" type="button" aria-label="${isVideo ? "播放" : "预览"} ${escapeHtml(filename)}">
+      ${mediaHtml}
+      ${playOverlay}
+      ${storageBadge}
+      ${durationBadge}
+    </button>
+    <div class="mcard-body">
+      <div class="mcard-top-row">
+        <button class="mcard-user" data-mact="open-folder" type="button" title="打开 @${escapeHtml(user)} 文件夹">@${escapeHtml(user)}</button>
+        <span class="mono">${formatBytes(row.size)}</span>
+      </div>
+      <div class="mcard-name" title="${escapeHtml(filename)}">${escapeHtml(filename)}</div>
+      <div class="mcard-meta">
+        <span>${escapeHtml(activeTime)}</span>
+        <span>${isVideo ? "视频" : "图片"}</span>
+      </div>
+      <div class="mcard-foot">
+        <button class="linkbtn" data-mact="play" type="button">${isVideo ? "播放" : "预览"}</button>
+        <div class="mcard-foot-icons">
+          ${tweetId ? `<button class="iconbtn" data-mact="tweet" type="button" title="打开原推文" aria-label="打开原推文">${ICON_TWEET}</button>` : ""}
+          ${cloudUrl ? `<a class="iconbtn" href="${escapeHtml(cloudUrl)}" target="_blank" rel="noopener noreferrer" title="在 Google Drive 打开" aria-label="在 Google Drive 打开">${ICON_DRIVE}</a>` : ""}
+          ${cloudFileId ? `<button class="iconbtn danger" data-mact="trash" type="button" title="移入 Drive 回收站" aria-label="移入 Drive 回收站 ${escapeHtml(filename)}">${ICON_TRASH}</button>` : ""}
+        </div>
+      </div>
+    </div>
+  </article>`;
+}
+
+function mediaListRowHtml(row) {
+  const user = row.username || "";
+  const filename = row.filename || "";
+  const tweetId = row.tweetId || "";
+  const key = row.key || "";
+  const isVideo = isVideoRow(row);
+  const localOk = Boolean(row.localExists);
+  const cloudUrl = row.cloudUrl || "";
+  const cloudFileId = row.cloudFileId || "";
+  const thumbUrl = row.thumbUrl || "";
+  const sourceLabel = localOk && cloudFileId ? "本地+云端" : (localOk ? "本地" : (cloudFileId || cloudUrl ? "云端" : "归档"));
+
+  const thumbInner = thumbUrl
+    ? `<img src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" decoding="async">`
+    : (isVideo ? ICON_VIDEO_PLACEHOLDER : ICON_IMAGE_PLACEHOLDER);
+
+  return `<div class="vrow" data-key="${escapeHtml(key)}" data-user="${escapeHtml(user)}" data-file="${escapeHtml(filename)}">
+    <button class="vrow-thumb-btn" data-mact="play" type="button" aria-label="播放 ${escapeHtml(filename)}">${thumbInner}</button>
+    <button class="vrow-name" data-mact="play" type="button" title="${escapeHtml(filename)}">${escapeHtml(filename)}</button>
+    <button class="vrow-user" data-mact="open-folder" type="button" title="查看 @${escapeHtml(user)}">@${escapeHtml(user)}</button>
+    <span class="vrow-time mono">${escapeHtml(shortWhen(row.createdAt || row.downloadedAt))}</span>
+    <span class="vrow-time mono">${escapeHtml(shortWhen(row.modifiedAt || row.downloadedAt))}</span>
+    <span class="vrow-size mono">${formatBytes(row.size)}</span>
+    <span class="tag">${sourceLabel}</span>
+    <span class="vrow-ops">
+      ${tweetId ? `<button class="iconbtn" data-mact="tweet" type="button" title="打开原推文" aria-label="打开原推文">${ICON_TWEET}</button>` : ""}
+      ${cloudUrl ? `<a class="iconbtn" href="${escapeHtml(cloudUrl)}" target="_blank" rel="noopener noreferrer" title="在 Google Drive 打开" aria-label="在 Google Drive 打开">${ICON_DRIVE}</a>` : ""}
+      ${cloudFileId ? `<button class="iconbtn danger" data-mact="trash" type="button" title="移入 Drive 回收站" aria-label="移入 Drive 回收站">${ICON_TRASH}</button>` : ""}
+    </span>
+  </div>`;
+}
+
+function mediaListTableHtml(rows, nameHeader = "文件名称") {
+  return `<div class="media-table">
+    <div class="vhead">
+      <span>封面</span>
+      <span>${escapeHtml(nameHeader)}</span>
+      <span>博主</span>
+      <span>创建时间</span>
+      <span>修改时间</span>
+      <span>大小</span>
+      <span>来源</span>
+      <span style="text-align:right">操作</span>
+    </div>
+    ${rows.map(mediaListRowHtml).join("")}
+  </div>`;
+}
+
+/* ---------- View 1: 主页 (Folders & In-Page Drill-Down) ---------- */
+
+async function loadFolders(force = false) {
+  if (state.foldersLoaded && !force && !state.foldersLoading) return;
+  if (state.foldersLoading) return;
+  state.foldersLoading = true;
+  try {
+    const params = new URLSearchParams({
+      sortBy: state.homeSortBy,
+      sortDir: state.homeSortDir,
+    });
+    if (state.homeSearch.trim()) params.set("q", state.homeSearch.trim());
+    const data = await api(`/api/folders?${params.toString()}`);
+    state.folders = Array.isArray(data.folders) ? data.folders : [];
+    state.foldersLoaded = true;
+    renderFolders();
+    syncVideosUserSelect();
+    updateNavBadges();
+  } catch (error) {
+    if (!String(error.message || "").includes("404")) {
+      toast(error.message || "加载博主文件夹失败", "bad");
+    }
+  } finally {
+    state.foldersLoading = false;
+  }
+}
+
+function renderFolders() {
+  const container = $("home-folders-container");
+  if (!container) return;
+  const kw = state.homeSearch.trim().toLowerCase();
+  const list = kw
+    ? state.folders.filter((f) => String(f.username || "").toLowerCase().includes(kw))
+    : state.folders;
+
+  const totalMedia = list.reduce((acc, f) => acc + (Number(f.totalCount) || 0), 0);
+  const totalBytes = list.reduce((acc, f) => acc + (Number(f.totalBytes) || 0), 0);
+  if ($("home-summary")) {
+    $("home-summary").textContent = `${list.length} 位博主 · ${totalMedia} 个媒体 · ${formatBytes(totalBytes)}`;
+  }
+
+  $("home-empty")?.classList.toggle("hidden", list.length > 0);
+  if (!list.length) {
+    container.innerHTML = "";
+    return;
+  }
+
+  if (state.homeViewMode === "list") {
+    container.className = "folders-table";
+    container.innerHTML = `
+      <div class="folder-thead">
+        <span>博主文件夹</span>
+        <span>视频 · 图片</span>
+        <span>占用空间</span>
+        <span>最近更新</span>
+        <span style="text-align:right">操作</span>
+      </div>
+      ${list.map((f) => {
+        const u = f.username || "";
+        return `<div class="folder-trow" data-folder-user="${escapeHtml(u)}" tabindex="0" role="button" aria-label="打开 @${escapeHtml(u)} 文件夹">
+          <span class="folder-tname">${ICON_FOLDER}<span>@${escapeHtml(u)}</span></span>
+          <span class="mono">${f.videoCount || 0} 视频 · ${f.imageCount || 0} 图片</span>
+          <span class="mono">${formatBytes(f.totalBytes)}</span>
+          <span class="mono">${escapeHtml(shortWhen(f.latestAt))}</span>
+          <span class="folder-tops">
+            <button class="btn ghost btn-sm" data-fact="update-user" data-user="${escapeHtml(u)}" type="button">更新</button>
+            ${f.cloudFolderUrl ? `<a class="iconbtn" href="${escapeHtml(f.cloudFolderUrl)}" target="_blank" rel="noopener noreferrer" title="在 Google Drive 打开" aria-label="在 Drive 打开 @${escapeHtml(u)}">${ICON_DRIVE}</a>` : ""}
+          </span>
+        </div>`;
+      }).join("")}
+    `;
+  } else {
+    container.className = "folders-grid";
+    container.innerHTML = list.map((f) => {
+      const u = f.username || "";
+      const thumbs = Array.isArray(f.coverThumbs) ? f.coverThumbs.filter(Boolean).slice(0, 3) : [];
+      const coversHtml = thumbs.length > 0
+        ? `<div class="folder-covers">${[0, 1, 2].map((idx) => thumbs[idx]
+          ? `<img src="${escapeHtml(thumbs[idx])}" alt="" loading="lazy" decoding="async">`
+          : '<span class="folder-cover-slot"></span>').join("")}</div>`
+        : "";
+      return `<article class="folder-card" data-folder-user="${escapeHtml(u)}" tabindex="0" role="button" aria-label="打开 @${escapeHtml(u)} 文件夹">
+        <div class="folder-card-top">
+          <div class="folder-title-wrap">
+            ${ICON_FOLDER}
+            <span class="folder-name">@${escapeHtml(u)}</span>
+          </div>
+          <div class="folder-hover-ops">
+            <button class="iconbtn" data-fact="update-user" data-user="${escapeHtml(u)}" type="button" title="更新抓取 @${escapeHtml(u)}" aria-label="更新抓取 @${escapeHtml(u)}">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+            </button>
+            ${f.cloudFolderUrl ? `<a class="iconbtn" href="${escapeHtml(f.cloudFolderUrl)}" target="_blank" rel="noopener noreferrer" title="在 Google Drive 打开" aria-label="在 Drive 打开 @${escapeHtml(u)}">${ICON_DRIVE}</a>` : ""}
+          </div>
+        </div>
+        ${coversHtml}
+        <div class="folder-card-meta">
+          <span>${f.videoCount || 0} 视频 · ${f.imageCount || 0} 图片</span>
+          <span class="mono">${formatBytes(f.totalBytes)}</span>
+        </div>
+        <div class="folder-card-meta">
+          <span>${f.localCount > 0 ? `本地 ${f.localCount}` : "云端归档"}</span>
+          <span class="mono">${escapeHtml(shortWhen(f.latestAt))}</span>
+        </div>
+      </article>`;
+    }).join("");
+  }
+}
+
+function openFolder(username) {
+  if (!username) return;
+  state.activeFolder = username;
+  state.folderSearch = "";
+  $("home-root-pane")?.classList.add("hidden");
+  $("home-folder-pane")?.classList.remove("hidden");
+  if ($("folder-title")) $("folder-title").textContent = `@${username}`;
+  syncFolderHeaderActions();
+  syncGlobalSearchForContext();
+  if (state.nav !== "home") setNav("home");
+  else loadFolderMedia(true);
+}
+
+function closeFolder() {
+  state.activeFolder = null;
+  state.folderRows = [];
+  $("home-folder-pane")?.classList.add("hidden");
+  $("home-root-pane")?.classList.remove("hidden");
+  syncGlobalSearchForContext();
+  loadFolders(true);
+}
+
+function syncFolderHeaderActions() {
+  const user = state.activeFolder;
+  if (!user) return;
+  const folder = state.folders.find((f) => String(f.username || "").toLowerCase() === user.toLowerCase()) || {};
+  const cs = state.env?.cloudSync || {};
+  const driveUrl = folder.cloudFolderUrl || (cs.userFolders && cs.userFolders[user.toLowerCase()]) || "";
+  const localCount = Number(folder.localCount ?? state.folderRows.filter((r) => r.localExists).length) || 0;
+  const totalCount = Number(state.folderTotal || folder.totalCount || state.folderRows.length) || 0;
+
+  if ($("folder-stats")) {
+    $("folder-stats").textContent = `${totalCount} 个文件${folder.totalBytes ? ` · ${formatBytes(folder.totalBytes)}` : ""}`;
+  }
+  const driveBtn = $("btn-folder-drive");
+  if (driveBtn) {
+    driveBtn.classList.toggle("hidden", !driveUrl);
+    if (driveUrl) driveBtn.href = driveUrl;
+  }
+  const zipBtn = $("btn-folder-zip");
+  if (zipBtn) {
+    zipBtn.classList.toggle("hidden", localCount <= 0);
+    zipBtn.href = `/api/media/zip?user=${encodeURIComponent(user)}`;
+    zipBtn.download = `${user}_media.zip`;
+  }
+  const cleanBtn = $("btn-folder-clean");
+  if (cleanBtn) cleanBtn.classList.toggle("hidden", localCount <= 0);
+}
+
+async function loadFolderMedia(reset = true) {
+  if (!state.activeFolder) return;
+  if (state.folderLoading) return;
+  state.folderLoading = true;
+  const offset = reset ? 0 : state.folderRows.length;
+  try {
+    const params = new URLSearchParams({
+      user: state.activeFolder,
+      sortBy: state.folderSortBy,
+      sortDir: state.folderSortDir,
+      dateRange: state.folderDateRange,
+      limit: String(MEDIA_PAGE_SIZE),
+      offset: String(offset),
+    });
+    if (state.folderKind !== "all") params.set("kind", state.folderKind);
+    if (state.folderSearch.trim()) params.set("q", state.folderSearch.trim());
+    const data = await api(`/api/completed?${params.toString()}`);
+    const rows = Array.isArray(data.rows) ? data.rows : [];
+    if (reset) {
+      state.folderRows = rows;
+    } else {
+      const seen = new Set(state.folderRows.map((r) => r.key || `${r.username}/${r.filename}`));
+      state.folderRows = state.folderRows.concat(rows.filter((r) => !seen.has(r.key || `${r.username}/${r.filename}`)));
+    }
+    state.folderTotal = Number(data.filteredTotal ?? data.total ?? state.folderRows.length);
+    state.folderHasMore = Boolean(data.hasMore);
+    syncFolderHeaderActions();
+    renderFolderMedia();
+  } catch (error) {
+    toast(error.message || "加载博主媒体失败", "bad");
+  } finally {
+    state.folderLoading = false;
+  }
+}
+
+function renderFolderMedia() {
+  const container = $("home-media-container");
+  if (!container) return;
+  const rows = state.folderRows;
+  $("home-media-empty")?.classList.toggle("hidden", rows.length > 0);
+  if (!rows.length) {
+    container.innerHTML = "";
+  } else if (state.homeViewMode === "list") {
+    container.className = "";
+    container.innerHTML = mediaListTableHtml(rows, "文件名称");
+  } else {
+    container.className = "media-grid";
+    container.innerHTML = rows.map((r) => mediaCardHtml(r, state.folderSortBy)).join("");
+  }
+
+  const moreRow = $("home-more");
+  if (moreRow) {
+    const showMore = state.folderHasMore && rows.length > 0;
+    moreRow.classList.toggle("hidden", !showMore);
+    if ($("home-more-note")) {
+      $("home-more-note").textContent = `已显示 ${rows.length} / 共 ${state.folderTotal} 条`;
+    }
+  }
+}
+
+/* ---------- View 2: 视频 ---------- */
+
+function syncVideosUserSelect() {
+  const sel = $("videos-user-filter");
+  if (!sel) return;
+  const current = state.videosUser;
+  const users = state.folders.map((f) => f.username).filter(Boolean).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  const html = ['<option value="">全部博主</option>']
+    .concat(users.map((u) => `<option value="${escapeHtml(u)}">@${escapeHtml(u)}</option>`))
+    .join("");
+  if (sel.innerHTML !== html) sel.innerHTML = html;
+  sel.value = users.includes(current) ? current : "";
+}
+
+async function loadVideos(reset = true) {
+  if (state.videosLoading) return;
+  state.videosLoading = true;
+  const offset = reset ? 0 : state.videosRows.length;
+  try {
+    const params = new URLSearchParams({
+      kind: "videos",
+      sortBy: state.videosSortBy,
+      sortDir: state.videosSortDir,
+      dateRange: state.videosDateRange,
+      limit: String(MEDIA_PAGE_SIZE),
+      offset: String(offset),
+    });
+    if (state.videosUser) params.set("user", state.videosUser);
+    if (state.videosStorage !== "all") params.set("storage", state.videosStorage);
+    if (state.videosSearch.trim()) params.set("q", state.videosSearch.trim());
+    const data = await api(`/api/completed?${params.toString()}`);
+    const rows = Array.isArray(data.rows) ? data.rows : [];
+    if (reset) {
+      state.videosRows = rows;
+    } else {
+      const seen = new Set(state.videosRows.map((r) => r.key || `${r.username}/${r.filename}`));
+      state.videosRows = state.videosRows.concat(rows.filter((r) => !seen.has(r.key || `${r.username}/${r.filename}`)));
+    }
+    state.videosTotal = Number(data.filteredTotal ?? data.totals?.videos ?? state.videosRows.length);
+    state.videosHasMore = Boolean(data.hasMore);
+    state.videosLoaded = true;
+    renderVideos();
+    updateNavBadges();
+  } catch (error) {
+    toast(error.message || "加载视频列表失败", "bad");
+  } finally {
+    state.videosLoading = false;
+  }
+}
+
+function renderVideos() {
+  const container = $("videos-list");
+  if (!container) return;
+  const rows = state.videosRows;
+
+  if ($("videos-summary")) $("videos-summary").textContent = `${state.videosTotal} 个视频`;
+  if ($("videos-time-badge")) $("videos-time-badge").textContent = SORT_TIME_BADGE[state.videosSortBy] || "按创建时间";
+  if ($("videos-sort-dir-label")) $("videos-sort-dir-label").textContent = state.videosSortDir === "asc" ? "升序 ↑" : "降序 ↓";
+
+  $("videos-empty")?.classList.toggle("hidden", rows.length > 0);
+  if (!rows.length) {
+    container.innerHTML = "";
+  } else if (state.videosViewMode === "list") {
+    container.className = "";
+    container.innerHTML = mediaListTableHtml(rows, "视频名称");
+  } else {
+    container.className = "media-grid";
+    container.innerHTML = rows.map((r) => mediaCardHtml(r, state.videosSortBy)).join("");
+  }
+
+  const moreRow = $("videos-more");
+  if (moreRow) {
+    const showMore = state.videosHasMore && rows.length > 0;
+    moreRow.classList.toggle("hidden", !showMore);
+    if ($("videos-more-note")) {
+      $("videos-more-note").textContent = `已显示 ${rows.length} / 共 ${state.videosTotal} 条`;
+    }
+  }
+}
+
+/* ---------- Lightbox Media Player & Trash Modal ---------- */
+
+function openMediaModal(row, sourceList) {
+  if (!row) return;
+  if (els.mediaModal.classList.contains("hidden")) mediaReturnFocus = document.activeElement;
+  const list = Array.isArray(sourceList) && sourceList.length
+    ? sourceList
+    : (state.nav === "home" && state.activeFolder ? state.folderRows : state.videosRows);
+  const idx = list.findIndex((r) => (row.key && r.key === row.key) || (r.username === row.username && r.filename === row.filename));
+  currentMediaPreview = { row, idx, list };
+
+  const user = row.username || "";
+  const filename = row.filename || "";
+  const tweetId = row.tweetId || "";
+  const streamUrl = mediaStreamUrl(row);
+  const durText = formatDurationMs(row.durationMs);
+  const stampText = formatWhen(rowTimestamp(row, state.nav === "videos" ? state.videosSortBy : state.folderSortBy));
+  const storageText = row.localExists && row.cloudFileId ? "本地 + Google Drive" : (row.localExists ? "服务器本地" : "Google Drive 云端");
+
+  $("media-modal-title").textContent = filename || "媒体预览";
+  $("media-modal-sub").textContent = [
+    user ? `@${user}` : "",
+    row.size ? formatBytes(row.size) : "",
+    durText ? `时长 ${durText}` : "",
+    stampText !== "—" ? stampText : "",
+    storageText,
+  ].filter(Boolean).join(" · ");
+
+  const stage = $("media-stage");
+  if (isVideoRow(row)) {
+    stage.innerHTML = `<video src="${escapeHtml(streamUrl)}" controls playsinline autoplay preload="metadata"></video>`;
+  } else {
+    stage.innerHTML = `<img src="${escapeHtml(streamUrl)}" alt="${escapeHtml(filename)}">`;
+  }
+
+  $("media-modal-tweet").disabled = !tweetId;
+  const driveBtn = $("media-modal-drive");
+  if (row.cloudUrl) {
+    driveBtn.href = row.cloudUrl;
+    driveBtn.classList.remove("hidden");
+  } else {
+    driveBtn.classList.add("hidden");
+  }
+  $("media-modal-delete")?.classList.toggle("hidden", !row.localExists);
+  $("media-modal-trash")?.classList.toggle("hidden", !row.cloudFileId);
+
+  const dlBtn = $("media-modal-download");
+  dlBtn.href = mediaDownloadUrl(row);
+  dlBtn.download = filename || "media";
+
+  $("media-modal-prev").disabled = idx <= 0;
+  $("media-modal-next").disabled = idx < 0 || idx >= list.length - 1;
+
+  els.mediaModal.classList.remove("hidden");
+  $("media-modal-close").focus();
+}
+
+function stepMediaModal(delta) {
+  if (!currentMediaPreview || !currentMediaPreview.list.length) return;
+  const nextIdx = currentMediaPreview.idx + delta;
+  if (nextIdx < 0 || nextIdx >= currentMediaPreview.list.length) return;
+  openMediaModal(currentMediaPreview.list[nextIdx], currentMediaPreview.list);
+}
+
+function closeMediaModal() {
+  const wasOpen = !els.mediaModal.classList.contains("hidden");
+  const returnFocus = mediaReturnFocus;
+  mediaReturnFocus = null;
+  const video = $("media-stage").querySelector("video");
+  if (video) { try { video.pause(); video.src = ""; } catch {} }
+  $("media-stage").innerHTML = "";
+  currentMediaPreview = null;
+  els.mediaModal.classList.add("hidden");
+  if (wasOpen) restoreFocus(returnFocus);
+}
+
+function openTrashModal(row) {
+  if (!row || !row.cloudFileId) return;
+  if (els.trashModal?.classList.contains("hidden")) trashReturnFocus = document.activeElement;
+  pendingTrashRow = row;
+  if ($("trash-modal-filename")) $("trash-modal-filename").textContent = row.filename || row.key || "";
+  const localWrap = $("trash-local-wrap");
+  const localChk = $("trash-delete-local");
+  if (localWrap && localChk) {
+    localWrap.classList.toggle("hidden", !row.localExists);
+    localChk.checked = Boolean(row.localExists);
+  }
+  els.trashModal?.classList.remove("hidden");
+  $("btn-trash-cancel")?.focus();
+}
+
+function closeTrashModal() {
+  const wasOpen = !els.trashModal?.classList.contains("hidden");
+  const ret = trashReturnFocus;
+  trashReturnFocus = null;
+  pendingTrashRow = null;
+  els.trashModal?.classList.add("hidden");
+  if (wasOpen) restoreFocus(ret);
+}
+
+/* ---------- Parsing & Quick Import (Downloads) ---------- */
 
 function extractUsername(token) {
   const raw = token.trim().replace(/^@+/, "");
@@ -482,11 +1365,8 @@ async function handleQuickImport(andStart) {
   if (added > 0 || andStart) {
     els.pasteInput.value = "";
     autoGrowPaste();
-    if (andStart) {
-      await startRun();
-    } else {
-      toast(`已加入 ${added} 个账号到队列`, "ok");
-    }
+    if (andStart) await startRun();
+    else toast(`已加入 ${added} 个账号到队列`, "ok");
   } else {
     toast("账号已在队列中", "warn");
   }
@@ -496,9 +1376,7 @@ function autoGrowPaste() {
   const el = els.pasteInput;
   if (!el) return;
   el.style.height = "";
-  if (el.value) {
-    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
-  }
+  if (el.value) el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
 }
 
 function handleFile(file) {
@@ -527,9 +1405,6 @@ function switchInputMode(mode) {
   $("mode-cmd").setAttribute("aria-selected", String(isCmd));
   $("input-accounts-box").classList.toggle("hidden", isCmd);
   $("input-cmd-box").classList.toggle("hidden", !isCmd);
-  if (window.matchMedia("(max-width: 639px)").matches && (state.mobileTab !== "queue" || state.view !== "accounts")) {
-    setView("accounts");
-  }
   if (isCmd) els.cmdInput.focus();
   else els.pasteInput.focus();
 }
@@ -548,9 +1423,7 @@ async function executeCommand(rawCmd) {
     els.cmdInput.value = "";
     state.cmdHistIdx = -1;
     state.cmdDraft = "";
-    if (data.action === "help" || data.action === "status") {
-      setView("logs");
-    }
+    if (data.action === "help" || data.action === "status") setView("logs");
     toast(data.message || "命令已执行", "ok");
   } catch (error) {
     await fetchLogs();
@@ -568,7 +1441,7 @@ async function fetchLogs() {
       state.logs = state.logs.concat(data.entries);
       if (state.logs.length > MAX_LOCAL_LOGS) state.logs = state.logs.slice(-MAX_LOCAL_LOGS);
       state.logSeq = Number(data.lastSeq) || state.logSeq;
-      if (state.view === "logs") renderLogs();
+      if (state.nav === "downloads" && state.view === "logs") renderLogs();
     } else if (Number(data.lastSeq) > state.logSeq) {
       state.logSeq = Number(data.lastSeq);
     }
@@ -598,9 +1471,7 @@ function visibleLogs() {
   return state.logs.filter((entry) => {
     if (lvl !== "all" && entry.level !== lvl) return false;
     if (user && String(entry.user || "").toLowerCase() !== user) return false;
-    if (q && !String(entry.text || "").toLowerCase().includes(q) && !String(entry.user || "").toLowerCase().includes(q)) {
-      return false;
-    }
+    if (q && !String(entry.text || "").toLowerCase().includes(q) && !String(entry.user || "").toLowerCase().includes(q)) return false;
     return true;
   });
 }
@@ -627,7 +1498,6 @@ function renderLogs() {
   });
   els.logTerminal.appendChild(frag);
   if (els.logAutoscroll.checked) els.logTerminal.scrollTop = els.logTerminal.scrollHeight;
-  updateMobileViewHeader();
 }
 
 /* ---------- Queue Rendering ---------- */
@@ -827,7 +1697,7 @@ function render() {
   renderCmdPreview();
   renderFailed();
   renderRoundbar();
-  updateMobileBadges();
+  updateNavBadges();
 }
 
 function renderStatusbar(counts) {
@@ -845,12 +1715,14 @@ function renderStatusbar(counts) {
   els.sbStats.textContent = parts.join(" · ");
 
   const filt = describeFilter(state.settings);
-  els.sbFilter.textContent = filt ? `筛选: ${filt}` : "筛选: 不限";
+  if (els.sbFilter) els.sbFilter.textContent = filt ? `筛选: ${filt}` : "筛选: 不限";
 
   const cloudSync = state.env?.cloudSync || {};
-  els.sbNote.textContent = state.settings.cloudSyncEnabled && cloudSync.targetConfigured
-    ? `Google Drive 自动同步已启用 (${state.settings.cloudSyncTarget})`
-    : "华为云香港直连 · 支持桌面与手机浏览器";
+  if (els.sbNote) {
+    els.sbNote.textContent = state.settings.cloudSyncEnabled && cloudSync.targetConfigured
+      ? `Google Drive 自动同步已启用 (${state.settings.cloudSyncTarget})`
+      : "Flexus 云端直连 · X.com & Google Drive";
+  }
 }
 
 function renderClock() {
@@ -1003,460 +1875,26 @@ async function retryFailures(ids, auto) {
   if (!auto) toast(`已重新排队 ${data.queued || 0} 个文件`, "ok");
 }
 
-/* ---------- Media Library (Gallery + List + Scheme A Cloud Redirect) ---------- */
-
-async function loadCompleted(force) {
-  if (state.doneLoaded && !force) return;
-  if (state.doneLoading) return;
-  state.doneLoading = true;
-  try {
-    const params = new URLSearchParams({ limit: String(DONE_PAGE_SIZE), offset: "0" });
-    if (state.doneFilter !== "all") params.set("kind", state.doneFilter);
-    if (state.doneStorage !== "all") params.set("storage", state.doneStorage);
-    if (state.doneSearch.trim()) params.set("q", state.doneSearch.trim());
-    const data = await api(`/api/completed?${params.toString()}`);
-    state.doneRows = Array.isArray(data.rows) ? data.rows : [];
-    state.doneTotals = data.totals || { all: 0, images: 0, videos: 0, local: 0, cloud: 0 };
-    state.doneHasMore = Boolean(data.hasMore);
-    state.doneLoaded = true;
-    renderCompleted();
-  } catch (error) {
-    toast(error.message || "读取媒体库失败", "bad");
-  } finally {
-    state.doneLoading = false;
-  }
-}
-
-async function loadMoreCompleted() {
-  if (state.doneLoading || !state.doneHasMore) return;
-  state.doneLoading = true;
-  const button = $("btn-done-more");
-  if (button) { button.disabled = true; button.textContent = "加载中…"; }
-  try {
-    const params = new URLSearchParams({
-      limit: String(DONE_PAGE_SIZE),
-      offset: String(state.doneRows.length),
-    });
-    if (state.doneFilter !== "all") params.set("kind", state.doneFilter);
-    if (state.doneStorage !== "all") params.set("storage", state.doneStorage);
-    if (state.doneSearch.trim()) params.set("q", state.doneSearch.trim());
-    const data = await api(`/api/completed?${params.toString()}`);
-    const rows = Array.isArray(data.rows) ? data.rows : [];
-    const seen = new Set(state.doneRows.map((row) => row.path || `${row.username}/${row.filename}`));
-    const fresh = rows.filter((row) => !seen.has(row.path || `${row.username}/${row.filename}`));
-    state.doneRows = state.doneRows.concat(fresh);
-    state.doneHasMore = Boolean(data.hasMore) && fresh.length > 0;
-    if (data.totals) state.doneTotals = data.totals;
-    renderCompleted();
-  } catch (error) {
-    toast(error.message || "加载更多失败", "bad");
-  } finally {
-    state.doneLoading = false;
-    if (button) { button.disabled = false; button.textContent = "加载更多"; }
-  }
-}
-
-function visibleCompleted() {
-  const keyword = state.doneSearch.trim().toLowerCase();
-  return state.doneRows.filter((row) => {
-    if (state.doneFilter === "images" || state.doneFilter === "videos") {
-      const isVideo = isVideoFile(row.filename);
-      if (state.doneFilter === "images" && isVideo) return false;
-      if (state.doneFilter === "videos" && !isVideo) return false;
-    }
-    if (state.doneStorage === "local" && !row.localExists) return false;
-    if (state.doneStorage === "cloud" && !row.cloudSynced) return false;
-    if (!keyword) return true;
-    return (
-      String(row.filename || "").toLowerCase().includes(keyword)
-      || String(row.username || "").toLowerCase().includes(keyword)
-    );
-  });
-}
-
-function completedGroups(rows) {
-  const groups = new Map();
-  for (const row of rows) {
-    const key = String(row.username || "").toLowerCase();
-    let group = groups.get(key);
-    if (!group) {
-      group = { user: row.username || "", rows: [], bytes: 0, latest: "", localCount: 0 };
-      groups.set(key, group);
-    }
-    group.rows.push(row);
-    group.bytes += Number(row.size) || 0;
-    if (row.localExists) group.localCount += 1;
-    const stamp = String(row.downloadedAt || "");
-    if (stamp > group.latest) group.latest = stamp;
-  }
-  return [...groups.values()].sort((a, b) => String(b.latest).localeCompare(String(a.latest)));
-}
-
-function completedCardHtml(row) {
-  const user = row.username || "";
-  const filename = row.filename || "";
-  const tweetId = row.tweetId || "";
-  const isVideo = isVideoFile(filename);
-  const localOk = Boolean(row.localExists);
-  const cloudUrl = row.cloudUrl || "";
-  const fileUrl = mediaFileUrl(user, filename);
-  const thumbUrl = row.thumbUrl || "";
-  const playOverlay = isVideo
-    ? '<span class="mcard-play-overlay" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><polygon points="8 5 19 12 8 19 8 5"/></svg></span>'
-    : "";
-
-  let thumbHtml = "";
-  let badgeHtml = "";
-  let primaryAction = "";
-
-  if (localOk) {
-    if (thumbUrl) {
-      thumbHtml = `<button class="mcard-thumb" data-dact="preview" type="button" aria-label="${isVideo ? "播放" : "预览"} ${escapeHtml(filename)}">
-           <img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(filename)}" loading="lazy" decoding="async">
-           ${playOverlay}
-           ${isVideo ? '<span class="mcard-badge is-video">视频</span>' : ""}
-         </button>`;
-    } else {
-      thumbHtml = isVideo
-        ? `<button class="mcard-thumb" data-dact="preview" type="button" aria-label="播放 ${escapeHtml(filename)}">
-             <video src="${escapeHtml(fileUrl)}#t=0.1" muted preload="metadata" playsinline></video>
-             <span class="mcard-badge is-video">视频</span>
-           </button>`
-        : `<button class="mcard-thumb" data-dact="preview" type="button" aria-label="预览 ${escapeHtml(filename)}">
-             <img src="${escapeHtml(fileUrl)}" alt="${escapeHtml(filename)}" loading="lazy">
-           </button>`;
-    }
-    primaryAction = cloudUrl
-      ? `<a class="linkbtn" href="${escapeHtml(cloudUrl)}" target="_blank" rel="noopener noreferrer">云端</a>`
-      : `<a class="linkbtn" href="${escapeHtml(mediaFileUrl(user, filename, true))}" download="${escapeHtml(filename)}">下载</a>`;
-  } else if (cloudUrl) {
-    // Scheme A + Scheme 1: Local micro-thumbnail cover + direct Google Drive playback
-    if (thumbUrl) {
-      thumbHtml = `<a class="mcard-thumb has-cloud-thumb" href="${escapeHtml(cloudUrl)}" target="_blank" rel="noopener noreferrer" aria-label="在 Google Drive 播放 ${escapeHtml(filename)}">
-          <img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(filename)}" loading="lazy" decoding="async">
-          ${playOverlay}
-          <span class="mcard-badge is-cloud">${isVideo ? "云端视频 ↗" : "云端图片 ↗"}</span>
-        </a>`;
-    } else {
-      thumbHtml = `<a class="mcard-thumb" href="${escapeHtml(cloudUrl)}" target="_blank" rel="noopener noreferrer" aria-label="在 Google Drive 播放 ${escapeHtml(filename)}">
-          <div class="mcard-cloud-stage">
-            ${ICON_DRIVE}
-            <span class="mcard-cloud-cta">在 Google Drive 打开播放 ↗</span>
-          </div>
-          <span class="mcard-badge is-cloud">${isVideo ? "云端视频" : "云端图片"}</span>
-        </a>`;
-    }
-    primaryAction = `<a class="linkbtn" href="${escapeHtml(cloudUrl)}" target="_blank" rel="noopener noreferrer">Drive 播放 ↗</a>`;
-  } else {
-    thumbHtml = `<div class="mcard-thumb"><div class="mcard-cloud-stage"><span class="mcard-cloud-cta is-muted">本地文件已清理</span></div></div>`;
-    primaryAction = tweetId
-      ? `<button class="linkbtn" data-dact="tweet" type="button">原推文</button>`
-      : "";
-  }
-
-  return `<article class="mcard" data-user="${escapeHtml(user)}" data-file="${escapeHtml(filename)}" data-tweet="${escapeHtml(tweetId)}" data-size="${Number(row.size) || 0}" data-cloud-url="${escapeHtml(cloudUrl)}" data-local="${localOk ? "1" : "0"}">
-    ${thumbHtml}
-    ${badgeHtml}
-    <div class="mcard-body">
-      <div class="mcard-name" title="${escapeHtml(filename)}">${escapeHtml(filename)}</div>
-      <div class="mcard-meta">
-        <span>${formatBytes(row.size)}</span>
-        <span>${escapeHtml(shortWhen(row.downloadedAt))}</span>
-      </div>
-      <div class="mcard-foot">
-        ${primaryAction}
-        <div class="mcard-foot-icons">
-          ${tweetId ? `<button class="iconbtn" data-dact="tweet" type="button" title="打开原推文" aria-label="打开原推文">${ICON_TWEET}</button>` : ""}
-          ${localOk ? `<button class="iconbtn danger" data-dact="delete-file" type="button" title="清理本地文件" aria-label="删除本地文件 ${escapeHtml(filename)}"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>` : ""}
-        </div>
-      </div>
-    </div>
-  </article>`;
-}
-
-function completedRowHtml(row) {
-  const user = row.username || "";
-  const filename = row.filename || "";
-  const tweetId = row.tweetId || "";
-  const isVideo = isVideoFile(filename);
-  const localOk = Boolean(row.localExists);
-  const cloudUrl = row.cloudUrl || "";
-  const thumbUrl = row.thumbUrl || "";
-  const leadThumb = thumbUrl
-    ? `<img class="crow-thumb" src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" decoding="async">`
-    : `<span class="kdot ${isVideo ? "v" : "i"}" title="${isVideo ? "视频" : "图片"}"></span>`;
-
-  let opsHtml = "";
-  if (localOk) {
-    opsHtml += `<button class="btn ghost btn-sm" data-dact="preview" type="button">${isVideo ? "播放" : "预览"}</button>`;
-    opsHtml += `<a class="btn ghost btn-sm" href="${escapeHtml(mediaFileUrl(user, filename, true))}" download="${escapeHtml(filename)}">下载</a>`;
-  }
-  if (cloudUrl) {
-    opsHtml += `<a class="btn primary btn-sm" href="${escapeHtml(cloudUrl)}" target="_blank" rel="noopener noreferrer">Drive 打开 ↗</a>`;
-  }
-  if (tweetId) {
-    opsHtml += `<button class="iconbtn" data-dact="tweet" type="button" title="打开原推文" aria-label="打开原推文">${ICON_TWEET}</button>`;
-  }
-  if (localOk) {
-    opsHtml += `<button class="iconbtn danger" data-dact="delete-file" type="button" title="清理本地" aria-label="删除本地文件 ${escapeHtml(filename)}"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>`;
-  }
-
-  return `<div class="crow" data-user="${escapeHtml(user)}" data-file="${escapeHtml(filename)}" data-tweet="${escapeHtml(tweetId)}" data-size="${Number(row.size) || 0}" data-cloud-url="${escapeHtml(cloudUrl)}" data-local="${localOk ? "1" : "0"}">
-    ${leadThumb}
-    <span class="cname" title="${escapeHtml(filename)}">${escapeHtml(filename)}</span>
-    <span class="cid">${cloudUrl && !localOk ? "Google Drive" : (localOk ? "本地" : "已移除")}</span>
-    <span class="csize">${formatBytes(row.size)}</span>
-    <span class="ctime">${escapeHtml(shortWhen(row.downloadedAt))}</span>
-    <span class="ops">${opsHtml}</span>
-  </div>`;
-}
-
-function groupHeadHtml(group) {
-  const initial = (group.user || "?").slice(0, 1);
-  const cs = state.env?.cloudSync || {};
-  const userKey = String(group.user || "").toLowerCase();
-  const driveDirUrl = (cs.userFolders && cs.userFolders[userKey]) || cs.folderUrl || "";
-  const zipBtn = group.localCount > 0
-    ? `<a class="btn ghost btn-sm" href="/api/media/zip?user=${encodeURIComponent(group.user)}" download="${escapeHtml(group.user)}_media.zip">打包 ZIP (${group.localCount})</a>`
-    : `<span class="tag">已全量转存云盘</span>`;
-  const driveBtn = driveDirUrl
-    ? `<a class="btn ghost btn-sm" href="${escapeHtml(driveDirUrl)}" target="_blank" rel="noopener noreferrer">Drive 目录 ↗</a>`
-    : "";
-  const cleanBtn = group.localCount > 0
-    ? `<button class="btn danger-ghost btn-sm" data-dact="delete-user" type="button">清理本地</button>`
-    : "";
-  return `<div class="cgroup" data-user="${escapeHtml(group.user)}">
-    <div class="cgroup-left">
-      <span class="avatar" aria-hidden="true">${escapeHtml(initial)}</span>
-      <span class="gname">@${escapeHtml(group.user)}</span>
-      <span class="gmeta">${group.rows.length} 个媒体 · ${formatBytes(group.bytes)}</span>
-    </div>
-    <div class="cgroup-actions">
-      ${driveBtn}
-      ${zipBtn}
-      ${cleanBtn}
-    </div>
-  </div>`;
-}
-
-function renderCompleted() {
-  const list = $("done-list");
-  if (!list) return;
-  const rows = visibleCompleted();
-  const groups = completedGroups(rows);
-  const isGrid = state.doneViewMode === "grid";
-
-  list.innerHTML = groups.map((group) => {
-    const inner = isGrid
-      ? `<div class="media-grid">${group.rows.map(completedCardHtml).join("")}</div>`
-      : `<div class="done-rows-list">${group.rows.map(completedRowHtml).join("")}</div>`;
-    return `<div class="done-group" data-user="${escapeHtml(group.user)}">${groupHeadHtml(group)}${inner}</div>`;
-  }).join("");
-
-  $("done-empty").classList.toggle("hidden", rows.length > 0);
-  const totals = state.doneTotals || {};
-  const allCount = totals.all || 0;
-  $("done-count").textContent = String(allCount);
-  $("d-all").textContent = allCount;
-  $("d-images").textContent = totals.images || 0;
-  $("d-videos").textContent = totals.videos || 0;
-  $("d-local").textContent = totals.local || 0;
-  $("d-cloud").textContent = totals.cloud || 0;
-  updateMobileBadges();
-
-  const moreRow = $("done-more");
-  if (moreRow) {
-    const more = state.doneHasMore && rows.length > 0;
-    moreRow.classList.toggle("hidden", !more);
-    if (more) $("done-more-note").textContent = `已显示 ${rows.length} 条记录`;
-  }
-  updateMobileViewHeader();
-}
-
-/* ---------- Media Lightbox Preview Modal ---------- */
-
-function openMediaModal({ user, filename, tweetId, size, cloudUrl }) {
-  if (!user || !filename) return;
-  if (els.mediaModal.classList.contains("hidden")) mediaReturnFocus = document.activeElement;
-  const flatList = visibleCompleted().filter((r) => r.localExists);
-  const idx = flatList.findIndex((r) => r.username === user && r.filename === filename);
-  currentMediaPreview = { user, filename, tweetId, size, cloudUrl: cloudUrl || "", idx, list: flatList };
-
-  const fileUrl = mediaFileUrl(user, filename);
-  $("media-modal-title").textContent = filename;
-  $("media-modal-sub").textContent = [
-    `@${user}`,
-    size ? formatBytes(size) : "",
-    tweetId ? `推文 ${tweetId}` : "",
-  ].filter(Boolean).join(" · ");
-
-  const stage = $("media-stage");
-  if (isVideoFile(filename)) {
-    stage.innerHTML = `<video src="${escapeHtml(fileUrl)}" controls playsinline autoplay preload="metadata"></video>`;
-  } else {
-    stage.innerHTML = `<img src="${escapeHtml(fileUrl)}" alt="${escapeHtml(filename)}">`;
-  }
-
-  $("media-modal-tweet").disabled = !tweetId;
-  const driveBtn = $("media-modal-drive");
-  if (cloudUrl) {
-    driveBtn.href = cloudUrl;
-    driveBtn.classList.remove("hidden");
-  } else {
-    driveBtn.classList.add("hidden");
-  }
-  $("media-modal-download").href = mediaFileUrl(user, filename, true);
-  $("media-modal-download").download = filename;
-
-  $("media-modal-prev").disabled = idx <= 0;
-  $("media-modal-next").disabled = idx < 0 || idx >= flatList.length - 1;
-
-  els.mediaModal.classList.remove("hidden");
-  $("media-modal-close").focus();
-}
-
-function stepMediaModal(delta) {
-  if (!currentMediaPreview || !currentMediaPreview.list.length) return;
-  const nextIdx = currentMediaPreview.idx + delta;
-  if (nextIdx < 0 || nextIdx >= currentMediaPreview.list.length) return;
-  const next = currentMediaPreview.list[nextIdx];
-  openMediaModal({
-    user: next.username,
-    filename: next.filename,
-    tweetId: next.tweetId,
-    size: next.size,
-    cloudUrl: next.cloudUrl,
-  });
-}
-
-function closeMediaModal() {
-  const wasOpen = !els.mediaModal.classList.contains("hidden");
-  const returnFocus = mediaReturnFocus;
-  mediaReturnFocus = null;
-  const video = $("media-stage").querySelector("video");
-  if (video) { try { video.pause(); video.src = ""; } catch {} }
-  $("media-stage").innerHTML = "";
-  currentMediaPreview = null;
-  els.mediaModal.classList.add("hidden");
-  if (wasOpen) restoreFocus(returnFocus);
-}
-
-/* ---------- View & Mobile Navigation ---------- */
-
-const mqTablet = window.matchMedia("(min-width: 640px) and (max-width: 1023px)");
-
-function syncSideDrawerInert() {
-  const side = $("workspace-side");
-  if (!side) return;
-  side.inert = mqTablet.matches && !document.body.classList.contains("side-open");
-}
-
-function updateMobileViewHeader() {
-  const titleEl = $("mob-view-title");
-  const metaEl = $("mob-view-meta");
-  if (!titleEl || !metaEl) return;
-  if (state.view === "done") {
-    titleEl.textContent = "媒体库";
-    metaEl.textContent = `${state.doneTotals.all || 0} 个媒体`;
-  } else if (state.view === "logs") {
-    titleEl.textContent = "实时日志";
-    metaEl.textContent = `${visibleLogs().length} 条日志`;
-  } else {
-    titleEl.textContent = "";
-    metaEl.textContent = "";
-  }
-}
-
 function setView(view) {
-  state.view = view;
-  document.body.dataset.view = view;
-  const map = { accounts: "view-accounts", logs: "view-logs", failed: "view-failed", done: "view-done" };
+  state.view = ["accounts", "logs", "failed"].includes(view) ? view : "accounts";
+  document.body.dataset.view = state.view;
+  const map = { accounts: "view-accounts", logs: "view-logs", failed: "view-failed" };
   Object.entries(map).forEach(([key, id]) => {
-    const on = key === view;
-    $(id).classList.toggle("active", on);
-    $(id).setAttribute("aria-selected", String(on));
-    $(id).tabIndex = on ? 0 : -1;
+    const on = key === state.view;
+    $(id)?.classList.toggle("active", on);
+    $(id)?.setAttribute("aria-selected", String(on));
+    if ($(id)) $(id).tabIndex = on ? 0 : -1;
   });
-  $("accounts-view").classList.toggle("hidden", view !== "accounts");
-  $("logs-view").classList.toggle("hidden", view !== "logs");
-  $("failed-view").classList.toggle("hidden", view !== "failed");
-  $("done-view").classList.toggle("hidden", view !== "done");
+  $("accounts-view")?.classList.toggle("hidden", state.view !== "accounts");
+  $("logs-view")?.classList.toggle("hidden", state.view !== "logs");
+  $("failed-view")?.classList.toggle("hidden", state.view !== "failed");
 
-  if (view === "logs") {
+  if (state.view === "logs") {
     state.logUnread = false;
     fetchLogs().then(renderLogs);
   }
-  if (view === "done") loadCompleted(true);
-
-  if (window.matchMedia("(max-width: 639px)").matches) {
-    if (view === "logs") syncMobileNav("logs", false);
-    else if (view === "done") syncMobileNav("done", false);
-    else syncMobileNav("queue", false);
-  }
-  updateMobileViewHeader();
+  syncGlobalSearchForContext();
   render();
-}
-
-function syncMobileNav(tab, alsoSwitchView = true) {
-  state.mobileTab = tab;
-  document.body.dataset.mobileTab = tab;
-  document.querySelectorAll(".mob-btn[data-mobile-tab]").forEach((btn) => {
-    const on = btn.dataset.mobileTab === tab;
-    btn.classList.toggle("active", on);
-    btn.setAttribute("aria-pressed", String(on));
-  });
-  if (alsoSwitchView) {
-    if (tab === "queue" && state.view !== "accounts") setView("accounts");
-    else if (tab === "logs" && state.view !== "logs") setView("logs");
-    else if (tab === "done" && state.view !== "done") setView("done");
-  }
-  if (tab === "logs") {
-    state.logUnread = false;
-    updateMobileBadges();
-  }
-}
-
-function openSideDrawer(scrollToSelector) {
-  if (window.matchMedia("(max-width: 639px)").matches) {
-    syncMobileNav("settings", false);
-  } else if (mqTablet.matches) {
-    document.body.classList.add("side-open");
-    $("side-backdrop").classList.remove("hidden");
-    $("btn-open-side").setAttribute("aria-expanded", "true");
-    syncSideDrawerInert();
-    if (!scrollToSelector) $("btn-close-side")?.focus();
-  }
-  if (scrollToSelector) {
-    const target = document.querySelector(scrollToSelector);
-    if (target) setTimeout(() => target.scrollIntoView({ behavior: "smooth", block: "nearest" }), 60);
-  }
-}
-
-function closeSideDrawer() {
-  const wasOpen = document.body.classList.contains("side-open");
-  document.body.classList.remove("side-open");
-  $("side-backdrop").classList.add("hidden");
-  $("btn-open-side").setAttribute("aria-expanded", "false");
-  syncSideDrawerInert();
-  if (wasOpen && mqTablet.matches) $("btn-open-side")?.focus();
-}
-
-function updateMobileBadges() {
-  const qBadge = $("mob-queue-badge");
-  const dBadge = $("mob-done-badge");
-  const lDot = $("mob-log-dot");
-  const fDot = $("mob-filter-dot");
-  if (qBadge) {
-    qBadge.textContent = String(state.queue.length);
-    qBadge.classList.toggle("hidden", state.queue.length === 0);
-  }
-  if (dBadge) {
-    const cnt = state.doneTotals.all || 0;
-    dBadge.textContent = cnt > 999 ? "999+" : String(cnt);
-    dBadge.classList.toggle("hidden", cnt === 0);
-  }
-  if (lDot) lDot.classList.toggle("hidden", !state.logUnread && !state.running);
-  if (fDot) fDot.classList.toggle("hidden", !describeFilter(state.settings) && !state.settings.cloudSyncEnabled);
 }
 
 /* ---------- Settings, Duration Filter & Cloud Sync UI ---------- */
@@ -1555,7 +1993,7 @@ function syncSettingsInputs() {
 function readSettingsFromInputs() {
   const minVal = clampInt(Number(els.durMin.value), 0, 120, 1);
   const secVal = clampInt(Number(els.durSec.value), 0, 59, 0);
-  let totalDur = clampInt(minVal * 60 + secVal, 5, 7200, 60);
+  const totalDur = clampInt(minVal * 60 + secVal, 5, 7200, 60);
 
   state.settings = {
     ...state.settings,
@@ -1610,102 +2048,104 @@ function renderCmdPreview() {
 function renderEnvChips() {
   const env = state.env || {};
 
-  // Cookies
   const ckChip = $("env-cookies");
-  ckChip.querySelector(".dot").className = "dot " + (env.cookiesFound ? "dot-ok" : "dot-bad");
-  $("env-cookies-text").textContent = env.cookiesFound ? "Cookie 已配置" : "未配置 Cookie";
-  const ckTag = $("cookie-status-tag");
-  ckTag.textContent = env.cookiesFound ? "已就绪" : "未配置";
-  ckTag.className = "tag " + (env.cookiesFound ? "tag-ok" : "tag-bad");
-
-  // Proxy / Network
-  const proxy = $("env-proxy");
-  const mode = state.settings.proxyMode;
-  let proxyText = env.cloudMode ? "香港直连" : "直连模式";
-  let proxyClass = "dot-ok";
-  if (mode === "manual") {
-    proxyText = "手动代理";
-    proxyClass = "dot-ok";
-  } else if (mode === "auto") {
-    proxyText = env.proxyOnline ? "代理在线" : "直连模式";
-    proxyClass = env.proxyOnline ? "dot-ok" : "dot-warn";
+  if (ckChip) {
+    ckChip.querySelector(".dot").className = "dot " + (env.cookiesFound ? "dot-ok" : "dot-bad");
+    $("env-cookies-text").textContent = env.cookiesFound ? "Cookie 已配置" : "未配置 Cookie";
   }
-  proxy.querySelector(".dot").className = "dot " + proxyClass;
-  $("env-proxy-text").textContent = proxyText;
+  const ckTag = $("cookie-status-tag");
+  if (ckTag) {
+    ckTag.textContent = env.cookiesFound ? "已就绪" : "未配置";
+    ckTag.className = "tag " + (env.cookiesFound ? "tag-ok" : "tag-bad");
+  }
 
-  // Cloud Sync (Google Drive)
+  const proxy = $("env-proxy");
+  if (proxy) {
+    const mode = state.settings.proxyMode;
+    let proxyText = env.cloudMode ? "香港直连" : "直连模式";
+    let proxyClass = "dot-ok";
+    if (mode === "manual") { proxyText = "手动代理"; proxyClass = "dot-ok"; }
+    else if (mode === "auto") {
+      proxyText = env.proxyOnline ? "代理在线" : "直连模式";
+      proxyClass = env.proxyOnline ? "dot-ok" : "dot-warn";
+    }
+    proxy.querySelector(".dot").className = "dot " + proxyClass;
+    $("env-proxy-text").textContent = proxyText;
+  }
+
   const cs = env.cloudSync || {};
   const cloudChip = $("env-cloud");
-  const cloudDot = cloudChip.querySelector(".dot");
-  if (cs.syncing) {
-    cloudDot.className = "dot dot-warn";
-    $("env-cloud-text").textContent = "云盘同步中…";
-    els.cloudStatusTag.textContent = "同步中…";
-    els.cloudStatusTag.className = "tag tag-warn";
-  } else if (!cs.targetConfigured) {
-    cloudDot.className = "dot dot-warn";
-    $("env-cloud-text").textContent = "Drive 未授权";
-    els.cloudStatusTag.textContent = "待授权";
-    els.cloudStatusTag.className = "tag tag-warn";
-  } else if (state.settings.cloudSyncEnabled) {
-    cloudDot.className = "dot dot-cloud";
-    $("env-cloud-text").textContent = "Drive 自动同步";
-    els.cloudStatusTag.textContent = "自动同步中";
-    els.cloudStatusTag.className = "tag tag-ok";
-  } else {
-    cloudDot.className = "dot dot-ok";
-    $("env-cloud-text").textContent = "Drive 已连接";
-    els.cloudStatusTag.textContent = "已连接 (未开启)";
-    els.cloudStatusTag.className = "tag";
+  if (cloudChip) {
+    const cloudDot = cloudChip.querySelector(".dot");
+    if (cs.syncing) {
+      cloudDot.className = "dot dot-warn";
+      $("env-cloud-text").textContent = "云盘同步中…";
+    } else if (!cs.targetConfigured) {
+      cloudDot.className = "dot dot-warn";
+      $("env-cloud-text").textContent = "Drive 未授权";
+    } else if (state.settings.cloudSyncEnabled) {
+      cloudDot.className = "dot dot-cloud";
+      $("env-cloud-text").textContent = "Drive 自动同步";
+    } else {
+      cloudDot.className = "dot dot-ok";
+      $("env-cloud-text").textContent = "Drive 已连接";
+    }
   }
 
-  els.cloudSetupGuide.classList.toggle("hidden", Boolean(cs.targetConfigured));
-  $("btn-cloud-run").disabled = Boolean(cs.syncing);
+  if (els.cloudStatusTag) {
+    if (cs.syncing) { els.cloudStatusTag.textContent = "同步中…"; els.cloudStatusTag.className = "tag tag-warn"; }
+    else if (!cs.targetConfigured) { els.cloudStatusTag.textContent = "待授权"; els.cloudStatusTag.className = "tag tag-warn"; }
+    else if (state.settings.cloudSyncEnabled) { els.cloudStatusTag.textContent = "自动同步中"; els.cloudStatusTag.className = "tag tag-ok"; }
+    else { els.cloudStatusTag.textContent = "已连接 (未开启)"; els.cloudStatusTag.className = "tag"; }
+  }
+
+  els.cloudSetupGuide?.classList.toggle("hidden", Boolean(cs.targetConfigured));
+  if ($("btn-cloud-run")) $("btn-cloud-run").disabled = Boolean(cs.syncing);
   const openDriveBtn = $("btn-cloud-open-drive");
   if (openDriveBtn) {
     const folderUrl = String(cs.folderUrl || "");
     openDriveBtn.classList.toggle("hidden", !folderUrl);
     if (folderUrl) openDriveBtn.href = folderUrl;
   }
+
   const verifiedCount = Number(cs.verifiedCount || 0);
   const verifiedBytes = Number(cs.verifiedBytes || 0);
-  const verifiedTail = verifiedCount > 0
-    ? ` · 云端档案共 ${verifiedCount} 个 (${formatBytes(verifiedBytes)})`
-    : "";
+  const verifiedTail = verifiedCount > 0 ? ` · 云端档案共 ${verifiedCount} 个 (${formatBytes(verifiedBytes)})` : "";
   const last = cs.lastSync || {};
-  if (cs.syncing) {
-    els.cloudSyncSummary.textContent = "正在将媒体上传至 Google Drive 并回写预览直链…";
-    els.cloudSyncSummary.classList.add("is-active");
-  } else if (last.at && last.summary) {
-    const baseSummary = `${last.at} · ${last.summary}`;
-    els.cloudSyncSummary.textContent = verifiedCount > 0 && !String(last.summary).includes("核对")
-      ? `${baseSummary}${verifiedTail}`
-      : (verifiedCount > 0 && verifiedBytes > 0 ? `${baseSummary}（共 ${formatBytes(verifiedBytes)}）` : baseSummary);
-    els.cloudSyncSummary.classList.toggle("is-active", last.status === "ok");
-  } else if (cs.targetConfigured) {
-    const baseText = state.settings.cloudSyncEnabled
-      ? `每次下载完成后自动同步至 ${state.settings.cloudSyncTarget}`
-      : "Google Drive 已连接，打开上方开关即可自动同步并释放空间";
-    els.cloudSyncSummary.textContent = `${baseText}${verifiedTail}`;
-    els.cloudSyncSummary.classList.toggle("is-active", Boolean(state.settings.cloudSyncEnabled));
-  } else {
-    els.cloudSyncSummary.textContent = "完成服务器 rclone 授权后即可开启“自动同步到云盘”";
-    els.cloudSyncSummary.classList.remove("is-active");
+  if (els.cloudSyncSummary) {
+    if (cs.syncing) {
+      els.cloudSyncSummary.textContent = "正在将媒体上传至 Google Drive 并回写预览直链…";
+      els.cloudSyncSummary.classList.add("is-active");
+    } else if (last.at && last.summary) {
+      const baseSummary = `${last.at} · ${last.summary}`;
+      els.cloudSyncSummary.textContent = verifiedCount > 0 && !String(last.summary).includes("核对")
+        ? `${baseSummary}${verifiedTail}`
+        : (verifiedCount > 0 && verifiedBytes > 0 ? `${baseSummary}（共 ${formatBytes(verifiedBytes)}）` : baseSummary);
+      els.cloudSyncSummary.classList.toggle("is-active", last.status === "ok");
+    } else if (cs.targetConfigured) {
+      const baseText = state.settings.cloudSyncEnabled
+        ? `每次下载完成后自动同步至 ${state.settings.cloudSyncTarget}`
+        : "Google Drive 已连接，打开上方开关即可自动同步并释放空间";
+      els.cloudSyncSummary.textContent = `${baseText}${verifiedTail}`;
+      els.cloudSyncSummary.classList.toggle("is-active", Boolean(state.settings.cloudSyncEnabled));
+    } else {
+      els.cloudSyncSummary.textContent = "完成服务器 rclone 授权后即可开启“自动同步到云盘”";
+      els.cloudSyncSummary.classList.remove("is-active");
+    }
   }
 
-  // Storage
   const st = env.storage || {};
   if (st.totalBytes > 0) {
     const freeStr = formatBytes(st.freeBytes);
     const usedPct = Math.min(100, Math.round(((st.totalBytes - st.freeBytes) / st.totalBytes) * 100));
-    $("env-storage-text").textContent = `余 ${freeStr}`;
-    $("storage-free-label").textContent = `${freeStr} 可用 / ${formatBytes(st.totalBytes)}`;
-    $("storage-fill").style.transform = `scaleX(${usedPct / 100})`;
-    $("storage-detail-label").textContent = st.outputDir || "/opt/X_Download/downloads";
+    if ($("env-storage-text")) $("env-storage-text").textContent = `余 ${freeStr}`;
+    if ($("storage-free-label")) $("storage-free-label").textContent = `${freeStr} 可用 / ${formatBytes(st.totalBytes)}`;
+    if ($("storage-fill")) $("storage-fill").style.transform = `scaleX(${usedPct / 100})`;
+    if ($("storage-detail-label")) $("storage-detail-label").textContent = st.outputDir || "/opt/X_Download/downloads";
   }
 
   const store = env.store || {};
-  $("store-badge").textContent = store.ready ? `${Number(store.media) || 0} 归档` : "扫描中…";
+  if ($("store-badge")) $("store-badge").textContent = store.ready ? `${Number(store.media) || 0} 归档` : "扫描中…";
 
   const thumbs = env.thumbs || {};
   const thumbBtn = $("btn-backfill-thumbs");
@@ -1720,14 +2160,16 @@ function renderEnvChips() {
 
   const filterChip = $("env-filter");
   const filtText = describeFilter(state.settings);
-  if (filtText) {
-    $("env-filter-text").textContent = filtText;
-    filterChip.classList.remove("hidden");
-  } else {
-    filterChip.classList.add("hidden");
+  if (filterChip) {
+    if (filtText) {
+      $("env-filter-text").textContent = filtText;
+      filterChip.classList.remove("hidden");
+    } else {
+      filterChip.classList.add("hidden");
+    }
   }
 
-  $("server-url-text").textContent = window.location.host || "XDL";
+  if ($("server-url-text")) $("server-url-text").textContent = window.location.host || "XDL";
 }
 
 /* ---------- Drawers ---------- */
@@ -1742,19 +2184,15 @@ function drawerCountText(item) {
 
 function mediaRowHtml(file) {
   const name = String(file.filename || "媒体文件");
+  const key = String(file.key || "");
   const tweet = String(file.tweetId || "");
   const when = String(file.downloadedAt || "").slice(0, 16);
   const cloudUrl = file.cloudUrl || "";
+  const cloudFileId = file.cloudFileId || "";
   const localOk = Boolean(file.localExists);
-  const tag = cloudUrl && !localOk ? "Google Drive ↗" : (localOk ? "本地可播" : "已清理");
+  const tag = cloudUrl && !localOk ? "Google Drive" : (localOk ? "本地可播" : "已归档");
   const meta = [when, tag].filter(Boolean).join(" · ");
-  if (!localOk && cloudUrl) {
-    return `<li><a class="media-row" href="${escapeHtml(cloudUrl)}" target="_blank" rel="noopener noreferrer">
-      <span class="media-main"><span class="media-name">${escapeHtml(name)}</span><span class="media-meta">${escapeHtml(meta)}</span></span>
-      <span class="fsize">${formatBytes(file.size)}</span>
-    </a></li>`;
-  }
-  return `<li><button class="media-row" type="button" data-drawer-act="preview-media" data-file="${escapeHtml(name)}" data-tweet="${escapeHtml(tweet)}" data-size="${Number(file.size) || 0}" data-cloud-url="${escapeHtml(cloudUrl)}">
+  return `<li><button class="media-row" type="button" data-drawer-act="preview-media" data-key="${escapeHtml(key)}" data-file="${escapeHtml(name)}" data-tweet="${escapeHtml(tweet)}" data-size="${Number(file.size) || 0}" data-cloud-url="${escapeHtml(cloudUrl)}" data-cloud-id="${escapeHtml(cloudFileId)}" data-local="${localOk ? "1" : "0"}">
     <span class="media-main"><span class="media-name">${escapeHtml(name)}</span><span class="media-meta">${escapeHtml(meta)}</span></span>
     <span class="fsize">${formatBytes(file.size)}</span>
   </button></li>`;
@@ -1778,9 +2216,7 @@ function renderDrawer(item) {
   const statusLine = item.status === "failed" && item.error ? `失败 · ${escapeHtml(item.error)}` : (STATUS_LABEL[item.status] || item.status);
   const media = drawerHistoryOpen ? ((drawerHistory && drawerHistory.history) || []) : (Array.isArray(item.recentMedia) ? item.recentMedia : []);
   const filt = item.filterSummary || describeFilter(state.settings) || "不限";
-  const scopeRow = isTweet
-    ? `<dt>任务范围</dt><dd>单条推文${item.tweetId ? ` (${escapeHtml(item.tweetId)})` : ""}</dd>`
-    : "";
+  const scopeRow = isTweet ? `<dt>任务范围</dt><dd>单条推文${item.tweetId ? ` (${escapeHtml(item.tweetId)})` : ""}</dd>` : "";
 
   els.drawerBody.innerHTML = `
     <dl class="kv">
@@ -1797,6 +2233,7 @@ function renderDrawer(item) {
     </div>
     ${media.length > 0 ? `<ul class="filelist">${media.map(mediaRowHtml).join("")}</ul>` : '<p class="drawer-note">暂无媒体记录。</p>'}
     <div class="drawer-actions">
+      <button class="btn ghost btn-sm" data-drawer-act="open-folder" type="button">打开文件夹</button>
       <button class="btn ghost btn-sm" data-drawer-act="view-logs" type="button">查看日志</button>
       <a class="btn ghost btn-sm" href="/api/media/zip?user=${encodeURIComponent(item.user)}" download="${escapeHtml(item.user)}_media.zip">打包 ZIP</a>
       <button class="btn ghost btn-sm" data-drawer-act="cloud-sync" type="button">同步到云盘</button>
@@ -1971,34 +2408,343 @@ function downloadTextFile(filename, content, mime = "text/plain;charset=utf-8") 
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function handleMediaContainerClick(event, listProvider) {
+  const actEl = event.target.closest("[data-mact]");
+  if (!actEl) return;
+  const card = actEl.closest("[data-file]");
+  if (!card) return;
+  const key = card.dataset.key || "";
+  const user = card.dataset.user || "";
+  const filename = card.dataset.file || "";
+  const list = listProvider();
+  const row = list.find((r) => (key && r.key === key) || (r.username === user && r.filename === filename));
+  if (!row) return;
+  const act = actEl.dataset.mact;
+  if (act === "play") {
+    openMediaModal(row, list);
+  } else if (act === "open-folder") {
+    openFolder(row.username);
+  } else if (act === "tweet" && row.tweetId) {
+    window.open(`https://x.com/${encodeURIComponent(row.username)}/status/${encodeURIComponent(row.tweetId)}`, "_blank", "noopener");
+  } else if (act === "trash" && row.cloudFileId) {
+    openTrashModal(row);
+  }
+}
+
 /* ---------- Event Binding ---------- */
 
 function bindEvents() {
-  $("server-url-chip").addEventListener("click", async () => {
+  // Theme & Sidebar & Primary Navigation
+  $("btn-theme-toggle")?.addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
+  $("btn-sidebar-toggle")?.addEventListener("click", openSidebarDrawer);
+  $("btn-sidebar-close")?.addEventListener("click", closeSidebarDrawer);
+  $("sidebar-backdrop")?.addEventListener("click", closeSidebarDrawer);
+
+  $("btn-new-download")?.addEventListener("click", () => {
+    setNav("downloads");
+    setView("accounts");
+    switchInputMode("accounts");
+    setTimeout(() => els.pasteInput?.focus(), 40);
+  });
+
+  document.querySelectorAll("[data-nav]").forEach((btn) => {
+    btn.addEventListener("click", () => setNav(btn.dataset.nav));
+  });
+
+  // Cloud Refresh buttons
+  $("btn-sidebar-refresh-cloud")?.addEventListener("click", triggerCloudRefresh);
+  $("btn-top-sync-refresh")?.addEventListener("click", triggerCloudRefresh);
+  $("btn-home-refresh")?.addEventListener("click", triggerCloudRefresh);
+  $("btn-videos-refresh")?.addEventListener("click", triggerCloudRefresh);
+
+  // Global Top Search Bar
+  let searchTimer = null;
+  els.globalSearch?.addEventListener("input", () => {
+    const val = els.globalSearch.value || "";
+    els.btnGlobalSearchClear?.classList.toggle("hidden", !val);
+    clearTimeout(searchTimer);
+    if (state.nav === "home") {
+      if (state.activeFolder) {
+        state.folderSearch = val;
+        searchTimer = setTimeout(() => loadFolderMedia(true), 240);
+      } else {
+        state.homeSearch = val;
+        renderFolders();
+        searchTimer = setTimeout(() => loadFolders(true), 280);
+      }
+    } else if (state.nav === "videos") {
+      state.videosSearch = val;
+      searchTimer = setTimeout(() => loadVideos(true), 240);
+    } else if (state.nav === "downloads") {
+      if (state.view === "logs") {
+        state.logSearch = val;
+        if (els.logSearch) els.logSearch.value = val;
+        renderLogs();
+      } else if (state.view === "failed") {
+        state.failedSearch = val;
+        if (els.failedSearch) els.failedSearch.value = val;
+        renderFailed();
+      } else {
+        state.search = val;
+        if (els.search) els.search.value = val;
+        render();
+      }
+    }
+  });
+  els.btnGlobalSearchClear?.addEventListener("click", () => {
+    if (!els.globalSearch) return;
+    els.globalSearch.value = "";
+    els.globalSearch.dispatchEvent(new Event("input"));
+    els.globalSearch.focus();
+  });
+
+  // Flexus Traffic Ring & Modal
+  $("traffic-ring-btn")?.addEventListener("click", openTrafficModal);
+  $("btn-settings-traffic")?.addEventListener("click", openTrafficModal);
+  $("traffic-modal-close")?.addEventListener("click", closeTrafficModal);
+  els.trafficModal?.addEventListener("click", (e) => { if (e.target === els.trafficModal) closeTrafficModal(); });
+
+  $("traffic-config-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      quotaGb: Number($("traffic-quota-gb").value) || 1024,
+      direction: $("traffic-direction").value || "outbound",
+      resetDay: clampInt(Number($("traffic-reset-day").value), 1, 28, 1),
+    };
+    const calRaw = $("traffic-calibrated-gb").value.trim();
+    if (calRaw !== "" && Number.isFinite(Number(calRaw))) {
+      payload.calibratedUsedGb = Math.max(0, Number(calRaw));
+    }
+    const btn = $("btn-traffic-save");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/traffic/config", payload);
+      if (res?.state) applyServerState(res.state);
+      if (res?.traffic) {
+        if (!state.env) state.env = {};
+        state.env.traffic = res.traffic;
+        renderTrafficRing(res.traffic);
+      }
+      toast("流量配额与校准已保存", "ok");
+      closeTrafficModal();
+    } catch (error) {
+      toast(error.message || "保存流量配置失败", "bad");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("btn-traffic-reset")?.addEventListener("click", async () => {
+    const btn = $("btn-traffic-reset");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/traffic/config", { resetCycle: true });
+      if (res?.state) applyServerState(res.state);
+      if (res?.traffic) {
+        if (!state.env) state.env = {};
+        state.env.traffic = res.traffic;
+        renderTrafficRing(res.traffic);
+      }
+      toast("已重置本月流量计数", "ok");
+    } catch (error) {
+      toast(error.message || "重置失败", "bad");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // View 1: Home (Folders & Drill-Down)
+  $("home-sort-by")?.addEventListener("change", (e) => {
+    state.homeSortBy = e.target.value || "updated";
+    loadFolders(true);
+  });
+  $("home-sort-dir")?.addEventListener("click", () => {
+    state.homeSortDir = state.homeSortDir === "desc" ? "asc" : "desc";
+    if ($("home-sort-dir-icon")) $("home-sort-dir-icon").textContent = state.homeSortDir === "asc" ? "↑" : "↓";
+    loadFolders(true);
+  });
+
+  function setHomeViewMode(mode) {
+    state.homeViewMode = mode === "list" ? "list" : "grid";
+    const isGrid = state.homeViewMode === "grid";
+    [["home-mode-grid", "home-mode-list"], ["home-media-mode-grid", "home-media-mode-list"]].forEach(([gId, lId]) => {
+      $(gId)?.classList.toggle("active", isGrid);
+      $(lId)?.classList.toggle("active", !isGrid);
+      $(gId)?.setAttribute("aria-pressed", String(isGrid));
+      $(lId)?.setAttribute("aria-pressed", String(!isGrid));
+    });
+    if (state.activeFolder) renderFolderMedia();
+    else renderFolders();
+  }
+  $("home-mode-grid")?.addEventListener("click", () => setHomeViewMode("grid"));
+  $("home-mode-list")?.addEventListener("click", () => setHomeViewMode("list"));
+  $("home-media-mode-grid")?.addEventListener("click", () => setHomeViewMode("grid"));
+  $("home-media-mode-list")?.addEventListener("click", () => setHomeViewMode("list"));
+
+  $("home-folders-container")?.addEventListener("click", async (event) => {
+    const updBtn = event.target.closest("[data-fact='update-user']");
+    if (updBtn) {
+      event.stopPropagation();
+      const user = updBtn.dataset.user;
+      if (!user) return;
+      await addToQueue([user]);
+      await startRun();
+      return;
+    }
+    if (event.target.closest("a")) return;
+    const card = event.target.closest("[data-folder-user]");
+    if (card) openFolder(card.dataset.folderUser);
+  });
+  $("home-folders-container")?.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    const card = event.target.closest("[data-folder-user]");
+    if (card && event.target === card) {
+      event.preventDefault();
+      openFolder(card.dataset.folderUser);
+    }
+  });
+
+  $("btn-folder-back")?.addEventListener("click", closeFolder);
+  $("btn-folder-update")?.addEventListener("click", async () => {
+    if (!state.activeFolder) return;
+    await addToQueue([state.activeFolder]);
+    await startRun();
+  });
+  $("btn-folder-clean")?.addEventListener("click", async () => {
+    if (!state.activeFolder) return;
+    const user = state.activeFolder;
+    const res = await postState("/api/media/delete", { user });
+    if (res) {
+      toast(`已清理 @${user} 的本地缓存文件`, "ok");
+      refreshActiveMediaViews();
+    }
+  });
+
+  document.querySelectorAll("[data-home-kind]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.folderKind = btn.dataset.homeKind || "all";
+      document.querySelectorAll("[data-home-kind]").forEach((o) => {
+        const on = o === btn;
+        o.classList.toggle("active", on);
+        o.setAttribute("aria-pressed", String(on));
+      });
+      loadFolderMedia(true);
+    });
+  });
+  document.querySelectorAll("[data-home-date]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.folderDateRange = btn.dataset.homeDate || "all";
+      document.querySelectorAll("[data-home-date]").forEach((o) => {
+        const on = o === btn;
+        o.classList.toggle("active", on);
+        o.setAttribute("aria-pressed", String(on));
+      });
+      loadFolderMedia(true);
+    });
+  });
+  $("home-media-sort-by")?.addEventListener("change", (e) => {
+    state.folderSortBy = e.target.value || "created";
+    loadFolderMedia(true);
+  });
+  $("home-media-sort-dir")?.addEventListener("click", () => {
+    state.folderSortDir = state.folderSortDir === "desc" ? "asc" : "desc";
+    if ($("home-media-sort-dir-icon")) $("home-media-sort-dir-icon").textContent = state.folderSortDir === "asc" ? "↑" : "↓";
+    loadFolderMedia(true);
+  });
+  $("btn-home-more")?.addEventListener("click", () => loadFolderMedia(false));
+  $("home-media-container")?.addEventListener("click", (e) => handleMediaContainerClick(e, () => state.folderRows));
+
+  // View 2: Videos
+  document.querySelectorAll("[data-videos-sort]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.videosSortBy = btn.dataset.videosSort || "created";
+      document.querySelectorAll("[data-videos-sort]").forEach((o) => {
+        const on = o === btn;
+        o.classList.toggle("active", on);
+        o.setAttribute("aria-pressed", String(on));
+      });
+      loadVideos(true);
+    });
+  });
+  $("videos-sort-dir")?.addEventListener("click", () => {
+    state.videosSortDir = state.videosSortDir === "desc" ? "asc" : "desc";
+    loadVideos(true);
+  });
+  document.querySelectorAll("[data-videos-date]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.videosDateRange = btn.dataset.videosDate || "all";
+      document.querySelectorAll("[data-videos-date]").forEach((o) => {
+        const on = o === btn;
+        o.classList.toggle("active", on);
+        o.setAttribute("aria-pressed", String(on));
+      });
+      loadVideos(true);
+    });
+  });
+  $("videos-user-filter")?.addEventListener("change", (e) => {
+    state.videosUser = e.target.value || "";
+    loadVideos(true);
+  });
+  document.querySelectorAll("[data-videos-storage]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.videosStorage = btn.dataset.videosStorage || "all";
+      document.querySelectorAll("[data-videos-storage]").forEach((o) => {
+        const on = o === btn;
+        o.classList.toggle("active", on);
+        o.setAttribute("aria-pressed", String(on));
+      });
+      loadVideos(true);
+    });
+  });
+  $("videos-mode-grid")?.addEventListener("click", () => {
+    state.videosViewMode = "grid";
+    $("videos-mode-grid").classList.add("active");
+    $("videos-mode-list").classList.remove("active");
+    $("videos-mode-grid").setAttribute("aria-pressed", "true");
+    $("videos-mode-list").setAttribute("aria-pressed", "false");
+    renderVideos();
+  });
+  $("videos-mode-list")?.addEventListener("click", () => {
+    state.videosViewMode = "list";
+    $("videos-mode-list").classList.add("active");
+    $("videos-mode-grid").classList.remove("active");
+    $("videos-mode-list").setAttribute("aria-pressed", "true");
+    $("videos-mode-grid").setAttribute("aria-pressed", "false");
+    renderVideos();
+  });
+  $("btn-videos-more")?.addEventListener("click", () => loadVideos(false));
+  $("videos-list")?.addEventListener("click", (e) => handleMediaContainerClick(e, () => state.videosRows));
+  $("btn-backfill-thumbs")?.addEventListener("click", async () => {
+    const res = await postState("/api/thumbs/backfill", {});
+    if (res) {
+      startPolling();
+      toast("正在后台补全本地微缩略图缓存…", "ok");
+    }
+  });
+
+  // Env Chips -> Settings Jump
+  function jumpToSetting(selector) {
+    setNav("settings");
+    const target = document.querySelector(selector);
+    if (target) setTimeout(() => target.scrollIntoView({ behavior: "smooth", block: "nearest" }), 60);
+  }
+  $("env-cookies")?.addEventListener("click", () => jumpToSetting("#cookie-panel"));
+  $("env-cloud")?.addEventListener("click", () => jumpToSetting("#cloud-panel"));
+  $("env-filter")?.addEventListener("click", () => jumpToSetting("#filter-panel"));
+
+  $("server-url-chip")?.addEventListener("click", async () => {
     const text = window.location.origin;
     try { await navigator.clipboard.writeText(text); toast(`已复制访问地址：${text}`, "ok"); }
     catch { toast(`访问地址：${text}`, "ok"); }
   });
-
-  $("env-cookies").addEventListener("click", () => openSideDrawer("#cookie-panel"));
-  $("env-cloud").addEventListener("click", () => openSideDrawer("#cloud-panel"));
-  $("env-filter").addEventListener("click", () => openSideDrawer("#filter-panel"));
-  $("btn-open-side").addEventListener("click", () => openSideDrawer());
-  $("btn-close-side").addEventListener("click", closeSideDrawer);
-  $("side-backdrop").addEventListener("click", closeSideDrawer);
-
-  $("btn-open-root").addEventListener("click", () => postState("/api/open", { kind: "dir" }));
-  $("btn-stop-service").addEventListener("click", openQuitModal);
+  $("btn-open-root")?.addEventListener("click", () => postState("/api/open", { kind: "dir" }));
+  $("btn-stop-service")?.addEventListener("click", openQuitModal);
 
   // Account & Session Security
   async function performLogout(endpoint) {
-    try {
-      stopPolling();
-      await api(endpoint, {});
-    } catch {}
+    try { stopPolling(); await api(endpoint, {}); } catch {}
     window.location.replace("/login?logged_out=1");
   }
-
   $("btn-logout")?.addEventListener("click", () => performLogout("/api/auth/logout"));
   $("btn-panel-logout")?.addEventListener("click", () => performLogout("/api/auth/logout"));
 
@@ -2039,29 +2785,13 @@ function bindEvents() {
     const newUsername = $("auth-new-user").value.trim();
     const newPassword = $("auth-new-pw").value;
     const confirmPassword = $("auth-confirm-pw").value;
-    if (!currentPassword) {
-      toast("请先输入当前密码", "warn");
-      $("auth-current-pw").focus();
-      return;
-    }
-    if (newPassword.length < 6) {
-      toast("新密码至少需要 6 位字符", "warn");
-      $("auth-new-pw").focus();
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      toast("两次输入的新密码不一致", "warn");
-      $("auth-confirm-pw").focus();
-      return;
-    }
+    if (!currentPassword) { toast("请先输入当前密码", "warn"); $("auth-current-pw").focus(); return; }
+    if (newPassword.length < 6) { toast("新密码至少需要 6 位字符", "warn"); $("auth-new-pw").focus(); return; }
+    if (newPassword !== confirmPassword) { toast("两次输入的新密码不一致", "warn"); $("auth-confirm-pw").focus(); return; }
     const btn = $("btn-change-password");
     btn.disabled = true;
     try {
-      const res = await postState("/api/auth/change-password", {
-        currentPassword,
-        newUsername,
-        newPassword,
-      });
+      const res = await postState("/api/auth/change-password", { currentPassword, newUsername, newPassword });
       if (res) {
         $("auth-current-pw").value = "";
         $("auth-new-user").value = "";
@@ -2077,20 +2807,17 @@ function bindEvents() {
   // Unified Quick Input
   $("mode-accounts").addEventListener("click", () => switchInputMode("accounts"));
   $("mode-cmd").addEventListener("click", () => switchInputMode("cmd"));
-
   els.quickForm.addEventListener("submit", (event) => {
     event.preventDefault();
     if (state.inputMode === "cmd") executeCommand(els.cmdInput.value);
     else handleQuickImport(true);
   });
-
   $("btn-add-only").addEventListener("click", () => handleQuickImport(false));
   $("btn-import-txt").addEventListener("click", () => els.fileInput.click());
   els.fileInput.addEventListener("change", () => {
     handleFile(els.fileInput.files[0]);
     els.fileInput.value = "";
   });
-
   els.pasteInput.addEventListener("input", autoGrowPaste);
   els.pasteInput.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
@@ -2134,27 +2861,21 @@ function bindEvents() {
       const p = btn.dataset.quickPreset;
       if (p === "short-video") {
         await commitSettings({ mediaType: "videos", durationFilterEnabled: true, maxVideoDuration: 60 });
-        toast("已切换：仅视频 ≤ 01:00", "ok");
+        toast("已套用：仅视频 ≤ 01:00", "ok");
       } else if (p === "videos") {
         await commitSettings({ mediaType: "videos", durationFilterEnabled: false });
-        toast("已切换：仅视频", "ok");
+        toast("已套用：仅视频", "ok");
       } else if (p === "images") {
         await commitSettings({ mediaType: "images", durationFilterEnabled: false });
-        toast("已切换：仅图片", "ok");
+        toast("已套用：仅图片", "ok");
       }
     });
   });
 
-  // Main View Tabs
-  $("view-accounts").addEventListener("click", () => setView("accounts"));
-  $("view-done").addEventListener("click", () => setView("done"));
-  $("view-logs").addEventListener("click", () => setView("logs"));
-  $("view-failed").addEventListener("click", () => setView("failed"));
-
-  // Mobile Bottom Nav
-  document.querySelectorAll(".mob-btn[data-mobile-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => syncMobileNav(btn.dataset.mobileTab, true));
-  });
+  // Downloads Subtabs
+  $("view-accounts")?.addEventListener("click", () => setView("accounts"));
+  $("view-logs")?.addEventListener("click", () => setView("logs"));
+  $("view-failed")?.addEventListener("click", () => setView("failed"));
 
   // Queue Filters & Actions
   document.querySelectorAll(".chip[data-filter]").forEach((chip) => {
@@ -2344,117 +3065,7 @@ function bindEvents() {
     } else if (act === "detail") openFailureDrawer(failure);
   });
 
-  // Completed Media Library
-  document.querySelectorAll(".chip[data-done]").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      state.doneFilter = chip.dataset.done;
-      document.querySelectorAll(".chip[data-done]").forEach((o) => {
-        const on = o === chip;
-        o.classList.toggle("active", on);
-        o.setAttribute("aria-pressed", String(on));
-      });
-      state.doneLoaded = false;
-      loadCompleted(true);
-    });
-  });
-
-  document.querySelectorAll(".chip[data-storage]").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      state.doneStorage = chip.dataset.storage;
-      document.querySelectorAll(".chip[data-storage]").forEach((o) => {
-        const on = o === chip;
-        o.classList.toggle("active", on);
-        o.setAttribute("aria-pressed", String(on));
-      });
-      state.doneLoaded = false;
-      loadCompleted(true);
-    });
-  });
-
-  $("done-mode-grid").addEventListener("click", () => {
-    state.doneViewMode = "grid";
-    $("done-mode-grid").classList.add("active");
-    $("done-mode-list").classList.remove("active");
-    $("done-mode-grid").setAttribute("aria-pressed", "true");
-    $("done-mode-list").setAttribute("aria-pressed", "false");
-    renderCompleted();
-  });
-  $("done-mode-list").addEventListener("click", () => {
-    state.doneViewMode = "list";
-    $("done-mode-list").classList.add("active");
-    $("done-mode-grid").classList.remove("active");
-    $("done-mode-list").setAttribute("aria-pressed", "true");
-    $("done-mode-grid").setAttribute("aria-pressed", "false");
-    renderCompleted();
-  });
-
-  let doneSearchTimer = null;
-  $("done-search").addEventListener("input", (event) => {
-    state.doneSearch = event.target.value || "";
-    clearTimeout(doneSearchTimer);
-    doneSearchTimer = setTimeout(() => { state.doneLoaded = false; loadCompleted(true); }, 250);
-  });
-
-  $("btn-backfill-thumbs")?.addEventListener("click", async () => {
-    const res = await postState("/api/thumbs/backfill", {});
-    if (res) {
-      startPolling();
-      toast("正在后台补全本地微缩略图缓存…", "ok");
-    }
-  });
-  $("btn-done-refresh").addEventListener("click", () => {
-    state.doneLoaded = false;
-    loadCompleted(true).then(() => toast("已刷新媒体库", "ok"));
-  });
-  $("btn-done-more").addEventListener("click", loadMoreCompleted);
-
-  $("btn-done-export").addEventListener("click", () => {
-    const rows = visibleCompleted();
-    if (!rows.length) { toast("没有可导出的记录", "warn"); return; }
-    const header = "博主,文件名,大小(字节),下载时间,推文链接,GoogleDrive链接\n";
-    const body = rows.map((row) => [
-      row.username,
-      `"${String(row.filename || "").replace(/"/g, '""')}"`,
-      row.size,
-      row.downloadedAt,
-      row.tweetId ? `https://x.com/${row.username}/status/${row.tweetId}` : "",
-      row.cloudUrl || "",
-    ].join(",")).join("\n");
-    downloadTextFile(`xdl-media-${Date.now()}.csv`, `\ufeff${header}${body}`, "text/csv;charset=utf-8");
-  });
-
-  $("done-list").addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-dact]");
-    if (!button) return;
-    const card = button.closest("[data-file]") || button.closest("[data-user]");
-    if (!card) return;
-    const user = card.dataset.user;
-    const tweetId = card.dataset.tweet;
-    const filename = card.dataset.file;
-    const size = Number(card.dataset.size) || 0;
-    const cloudUrl = card.dataset.cloudUrl || "";
-    const act = button.dataset.dact;
-
-    if (act === "preview" && user && filename) {
-      openMediaModal({ user, filename, tweetId, size, cloudUrl });
-    } else if (act === "tweet" && tweetId) {
-      window.open(`https://x.com/${encodeURIComponent(user)}/status/${encodeURIComponent(tweetId)}`, "_blank", "noopener");
-    } else if (act === "delete-file" && user && filename) {
-      const res = await postState("/api/media/delete", { user, filename });
-      if (res) {
-        toast(`已清理本地文件 ${filename}`, "ok");
-        loadCompleted(true);
-      }
-    } else if (act === "delete-user" && user) {
-      const res = await postState("/api/media/delete", { user });
-      if (res) {
-        toast(`已清理 @${user} 的本地媒体文件`, "ok");
-        loadCompleted(true);
-      }
-    }
-  });
-
-  // Cloud Sync (Google Drive · 方案 A)
+  // Cloud Sync (Settings)
   $("btn-copy-setup-cmd").addEventListener("click", async () => {
     const cmd = $("cloud-setup-cmd").textContent.trim();
     try { await navigator.clipboard.writeText(cmd); toast("已复制授权命令", "ok"); }
@@ -2508,10 +3119,7 @@ function bindEvents() {
   $("btn-save-tokens").addEventListener("click", async () => {
     const authToken = $("ck-auth-token").value.trim();
     const ct0 = $("ck-ct0").value.trim();
-    if (!authToken || !ct0) {
-      toast("请同时填写 auth_token 和 ct0", "warn");
-      return;
-    }
+    if (!authToken || !ct0) { toast("请同时填写 auth_token 和 ct0", "warn"); return; }
     const res = await postState("/api/upload-cookies", { authToken, ct0 });
     if (res) {
       $("ck-auth-token").value = "";
@@ -2606,7 +3214,7 @@ function bindEvents() {
     const res = await postState("/api/backfill", {});
     if (res) {
       toast(`已扫描并更新档案 (${res.media || 0} 条)`, "ok");
-      loadCompleted(true);
+      refreshActiveMediaViews();
     }
   });
 
@@ -2624,6 +3232,7 @@ function bindEvents() {
     } catch { toast("复制失败", "bad"); }
   });
   $("btn-fill-cmd").addEventListener("click", () => {
+    setNav("downloads");
     switchInputMode("cmd");
     els.cmdInput.value = els.cmdPreview.textContent.replace(/ \\\n\s+/g, " ").replace("<用户名>", "NASA");
     els.cmdInput.focus();
@@ -2647,18 +3256,52 @@ function bindEvents() {
   $("media-modal-next").addEventListener("click", () => stepMediaModal(1));
   els.mediaModal.addEventListener("click", (e) => { if (e.target === els.mediaModal) closeMediaModal(); });
   $("media-modal-tweet").addEventListener("click", () => {
-    if (currentMediaPreview && currentMediaPreview.tweetId) {
-      window.open(`https://x.com/${encodeURIComponent(currentMediaPreview.user)}/status/${encodeURIComponent(currentMediaPreview.tweetId)}`, "_blank", "noopener");
+    const row = currentMediaPreview?.row;
+    if (row && row.tweetId) {
+      window.open(`https://x.com/${encodeURIComponent(row.username)}/status/${encodeURIComponent(row.tweetId)}`, "_blank", "noopener");
     }
   });
   $("media-modal-delete").addEventListener("click", async () => {
-    if (!currentMediaPreview) return;
-    const { user, filename } = currentMediaPreview;
-    const res = await postState("/api/media/delete", { user, filename });
+    const row = currentMediaPreview?.row;
+    if (!row) return;
+    const res = await postState("/api/media/delete", { user: row.username, filename: row.filename });
     if (res) {
-      toast(`已清理本地文件 ${filename}`, "ok");
+      toast(`已清理本地缓存 ${row.filename}`, "ok");
       closeMediaModal();
-      loadCompleted(true);
+      refreshActiveMediaViews();
+    }
+  });
+  $("media-modal-trash")?.addEventListener("click", () => {
+    const row = currentMediaPreview?.row;
+    if (row && row.cloudFileId) openTrashModal(row);
+  });
+
+  // Trash Confirmation Modal
+  $("btn-trash-cancel")?.addEventListener("click", closeTrashModal);
+  els.trashModal?.addEventListener("click", (e) => { if (e.target === els.trashModal) closeTrashModal(); });
+  $("btn-trash-confirm")?.addEventListener("click", async () => {
+    const row = pendingTrashRow;
+    if (!row) return;
+    const btn = $("btn-trash-confirm");
+    btn.disabled = true;
+    btn.textContent = "处理中…";
+    try {
+      const res = await api("/api/media/trash", {
+        key: row.key,
+        user: row.username,
+        filename: row.filename,
+        deleteLocal: Boolean($("trash-delete-local")?.checked),
+      });
+      if (res?.state) applyServerState(res.state);
+      toast(`已将 ${row.filename} 移入 Google Drive 回收站`, "ok");
+      if (currentMediaPreview?.row?.key === row.key) closeMediaModal();
+      closeTrashModal();
+      refreshActiveMediaViews();
+    } catch (error) {
+      toast(error.message || "移入回收站失败", "bad");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "确认移入回收站";
     }
   });
 
@@ -2680,16 +3323,24 @@ function bindEvents() {
     if (!item) return;
     const act = button.dataset.drawerAct;
     if (act === "preview-media") {
-      openMediaModal({
-        user: item.user,
+      const row = findMediaRowByKeyOrFile(button.dataset.key, item.user, button.dataset.file) || {
+        key: button.dataset.key || "",
+        username: item.user,
         filename: button.dataset.file,
-        tweetId: button.dataset.tweet,
+        tweetId: button.dataset.tweet || "",
         size: Number(button.dataset.size) || 0,
         cloudUrl: button.dataset.cloudUrl || "",
-      });
+        cloudFileId: button.dataset.cloudId || "",
+        localExists: button.dataset.local === "1",
+      };
+      openMediaModal(row, [row]);
+    } else if (act === "open-folder") {
+      closeDrawer();
+      openFolder(item.user);
     } else if (act === "view-logs") {
       closeDrawer();
       state.logUser = item.user;
+      setNav("downloads");
       setView("logs");
     } else if (act === "cloud-sync") {
       const res = await postState("/api/cloud-sync/run", { user: item.user });
@@ -2713,27 +3364,40 @@ function bindEvents() {
       trapOverlayFocus(event, topOverlay);
       return;
     }
-    if (!els.mediaModal.classList.contains("hidden")) {
+    if (!els.mediaModal.classList.contains("hidden") && els.trashModal?.classList.contains("hidden")) {
       if (event.key === "ArrowLeft") { event.preventDefault(); stepMediaModal(-1); return; }
       if (event.key === "ArrowRight") { event.preventDefault(); stepMediaModal(1); return; }
     }
+    if (event.key === "/" && !topOverlay) {
+      const tag = (document.activeElement?.tagName || "").toUpperCase();
+      const editable = document.activeElement?.isContentEditable;
+      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT" && !editable) {
+        event.preventDefault();
+        els.globalSearch?.focus();
+        els.globalSearch?.select();
+        return;
+      }
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
+      setNav("downloads");
       switchInputMode("cmd");
       els.cmdInput.select();
     } else if (event.key === "Escape") {
-      if (!els.mediaModal.classList.contains("hidden")) closeMediaModal();
+      if (!els.trashModal?.classList.contains("hidden")) closeTrashModal();
+      else if (!els.mediaModal.classList.contains("hidden")) closeMediaModal();
+      else if (!els.trafficModal?.classList.contains("hidden")) closeTrafficModal();
       else if (!els.closeModal.classList.contains("hidden")) closeQuitModal();
       else if (!els.drawer.classList.contains("hidden")) closeDrawer();
-      else if (document.body.classList.contains("side-open")) closeSideDrawer();
+      else if (document.body.classList.contains("sidebar-open")) closeSidebarDrawer();
     }
   });
 
   mqTablet.addEventListener("change", () => {
-    if (!mqTablet.matches && document.body.classList.contains("side-open")) {
-      closeSideDrawer();
+    if (!mqTablet.matches && document.body.classList.contains("sidebar-open")) {
+      closeSidebarDrawer();
     } else {
-      syncSideDrawerInert();
+      syncSidebarInert();
     }
   });
 
@@ -2741,10 +3405,12 @@ function bindEvents() {
 }
 
 function getTopOverlay() {
+  if (!els.trashModal?.classList.contains("hidden")) return els.trashModal.querySelector(".modal");
   if (!els.mediaModal.classList.contains("hidden")) return els.mediaModal.querySelector(".modal");
+  if (!els.trafficModal?.classList.contains("hidden")) return els.trafficModal.querySelector(".modal");
   if (!els.closeModal.classList.contains("hidden")) return els.closeModal.querySelector(".modal");
   if (!els.drawer.classList.contains("hidden")) return els.drawer;
-  if (document.body.classList.contains("side-open")) return $("workspace-side");
+  if (document.body.classList.contains("sidebar-open")) return $("app-sidebar");
   return null;
 }
 
@@ -2782,13 +3448,9 @@ function legacyCopyText(text) {
   document.body.appendChild(ta);
   ta.focus();
   ta.select();
-  try {
-    ta.setSelectionRange(0, text.length);
-  } catch {}
+  try { ta.setSelectionRange(0, text.length); } catch {}
   let ok = false;
-  try {
-    ok = document.execCommand("copy");
-  } catch {}
+  try { ok = document.execCommand("copy"); } catch {}
   document.body.removeChild(ta);
   return ok;
 }
@@ -2818,16 +3480,10 @@ function applyShortcutConfig(data) {
     dlBtn.href = data.downloadPath || "/shortcut/XDL.shortcut";
     dlBtn.classList.toggle("is-disabled", notReady);
     dlBtn.setAttribute("aria-disabled", notReady ? "true" : "false");
-    dlBtn.textContent = notReady
-      ? "安装包尚未构建（见下方手动步骤）"
-      : "一键获取 XDL 快捷指令（.shortcut）";
+    dlBtn.textContent = notReady ? "安装包尚未构建（见下方手动步骤）" : "一键获取 XDL 快捷指令（.shortcut）";
   }
-  if ($("shortcut-inspect-url")) {
-    $("shortcut-inspect-url").textContent = `${origin}${data.inspectPath || "/api/shortcut/inspect"}`;
-  }
-  if ($("shortcut-submit-url")) {
-    $("shortcut-submit-url").textContent = `${origin}${data.submitPath || "/api/shortcut/submit"}`;
-  }
+  if ($("shortcut-inspect-url")) $("shortcut-inspect-url").textContent = `${origin}${data.inspectPath || "/api/shortcut/inspect"}`;
+  if ($("shortcut-submit-url")) $("shortcut-submit-url").textContent = `${origin}${data.submitPath || "/api/shortcut/submit"}`;
   const authOn = data.authRequired !== false;
   $("shortcut-token-wrap")?.classList.toggle("hidden", !authOn);
   $("shortcut-noauth-note")?.classList.toggle("hidden", authOn);
@@ -2861,11 +3517,7 @@ async function runShortcutInspectTest() {
   const btn = $("btn-shortcut-test");
   if (!input || !out || !btn) return;
   const url = input.value.trim();
-  if (!url) {
-    toast("请先粘贴 X 推文或主页链接", "warn");
-    input.focus();
-    return;
-  }
+  if (!url) { toast("请先粘贴 X 推文或主页链接", "warn"); input.focus(); return; }
   btn.disabled = true;
   btn.textContent = "识别中…";
   out.classList.remove("hidden", "is-active");
@@ -2890,20 +3542,15 @@ async function runShortcutInspectTest() {
 function bindShortcutEvents() {
   const panel = $("shortcut-panel");
   if (!panel) return;
-
   $("btn-copy-shortcut-token")?.addEventListener("click", () => {
     const token = ($("shortcut-token-input")?.value || "").trim();
     copyTextWithToast(token, "Shortcut API Token 已复制");
   });
-
   $("btn-copy-shortcut-link")?.addEventListener("click", () => {
-    const link = `${window.location.origin || ""}/shortcut`;
-    copyTextWithToast(link, "一键安装链接已复制，在 iPhone Safari 打开即可");
+    copyTextWithToast(`${window.location.origin || ""}/shortcut`, "一键安装链接已复制，在 iPhone Safari 打开即可");
   });
-
   $("btn-copy-shortcut-origin")?.addEventListener("click", () => {
-    const origin = window.location.origin || "";
-    copyTextWithToast(origin, "服务器地址已复制");
+    copyTextWithToast(window.location.origin || "", "服务器地址已复制");
   });
 
   let rotateArmTimer = null;
@@ -2948,30 +3595,26 @@ function bindShortcutEvents() {
       : (copyBtn.dataset.copyText || "");
     copyTextWithToast(text, `已复制：${text}`);
   });
-
   $("btn-shortcut-test")?.addEventListener("click", runShortcutInspectTest);
   $("shortcut-test-url")?.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      runShortcutInspectTest();
-    }
+    if (event.key === "Enter") { event.preventDefault(); runShortcutInspectTest(); }
   });
 }
 
 /* ---------- Init ---------- */
 
 async function init() {
+  applyTheme(state.theme);
   bindEvents();
   bindShortcutEvents();
   syncSettingsInputs();
-  syncSideDrawerInert();
+  syncSidebarInert();
+  setNav("home");
+  setView("accounts");
   try {
     const data = await api("/api/state");
     applyServerState(data);
-    setView("accounts");
-    await fetchLogs();
-    loadCompleted(true);
-    loadShortcutConfig();
+    await Promise.allSettled([fetchLogs(), loadFolders(true), loadShortcutConfig()]);
     const syncing = Boolean(data?.env?.cloudSync?.syncing);
     if (data.running || data.busy || data.paused || syncing) startPolling();
   } catch {
