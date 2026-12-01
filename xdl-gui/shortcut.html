@@ -41,11 +41,12 @@
         <code class="mono" id="landing-server-origin"></code>
         <button class="btn ghost btn-sm" id="btn-copy-landing-origin" type="button">复制地址</button>
       </div>
+      <p class="fieldnote hidden" id="landing-http-hint"></p>
     </div>
 
     <ol class="shortcut-steps shortcut-install-steps">
       <li><strong>下载并添加</strong>：点击上方按钮下载安装包，在 Safari 下载列表中打开“XDL下载.shortcut”并直接点<strong>添加快捷指令</strong>（已移除易在 iOS 18.5+ / iOS 26 卡死的导入提问页）。</li>
-      <li><strong>粘贴地址与 Token</strong>：在「快捷指令」App 点 <strong>XDL下载</strong> 右上角 <strong>…</strong> 编辑，将上方<strong>服务器地址</strong>（含 <code>http://</code> 或 <code>https://</code>）和控制台的 <strong>Shortcut API Token</strong>（无密码模式留空）粘贴到顶部前两个「文本」框，点<strong>完成</strong>。</li>
+      <li><strong>粘贴地址与 Token</strong>：在「快捷指令」App 点 <strong>XDL下载</strong> 右上角 <strong>…</strong> 编辑，第 1 个「文本」框默认留空——直接粘贴上方<strong>服务器地址</strong>或纯 IP（未写协议头时会自动补 <code>http://</code>，并自动清理多余空格、换行和重复前缀），第 2 个「文本」框粘贴控制台的 <strong>Shortcut API Token</strong>（无密码模式留空），点<strong>完成</strong>。</li>
       <li><strong>在 X 中直接分享使用</strong>：浏览推文或博主主页时点 <strong>分享 → XDL 下载</strong>，弹出视频时长限制框并自动派发到服务器（引用转发会自动询问单条或原作者全部媒体）。</li>
     </ol>
 
@@ -63,8 +64,13 @@
 (function () {
   var originEl = document.getElementById("landing-server-origin");
   var copyBtn = document.getElementById("btn-copy-landing-origin");
-  var origin = window.location.origin || "";
+  var httpHintEl = document.getElementById("landing-http-hint");
+  var origin = (window.location.origin || "").trim().replace(/\/+$/, "");
   if (originEl) originEl.textContent = origin;
+  if (httpHintEl && window.location.protocol === "http:") {
+    httpHintEl.textContent = "当前站点通过 HTTP 访问，请直接复制上方地址或粘贴纯 IP（快捷指令会自动补 http://），切勿手动改成 https://，否则 iOS 会报「协议错误」。";
+    httpHintEl.classList.remove("hidden");
+  }
 
   function markCopied() {
     if (!copyBtn) return;

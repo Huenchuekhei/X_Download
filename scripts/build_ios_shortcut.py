@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -22,6 +23,57 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = BASE_DIR / "xdl-gui" / "xdl-download.shortcut"
 HUBSIGN_URL = "https://hubsign.routinehub.services/sign"
 NS_UUID = uuid.UUID("6d6c3e2a-91d4-4f88-a731-1b2c3d4e5f01")
+
+WHITESPACE_STRIP_PATTERN = r"[\s" + "\u200b\u200c\u200d\ufeff]+"
+
+# Ordered URL sanitization passes shared between the plist actions and Python tests:
+# (id_suffix, find, replace, is_regex, case_sensitive)
+SERVER_URL_REPLACEMENTS: tuple[tuple[str, str, str, bool, bool], ...] = (
+    ("ws", WHITESPACE_STRIP_PATTERN, "", True, False),
+    ("colon", "：", ":", False, False),
+    ("slash", "／", "/", False, False),
+    ("dot", "。", ".", False, False),
+    ("dup-scheme", r"^(?:https?:/*)+(?=https?:/*)", "", True, False),
+    ("fix-scheme", r"^(https?)(?::/*|//+)([^/])", "$1://$2", True, False),
+    ("lower-https", r"^https://", "https://", True, False),
+    ("lower-http", r"^http://", "http://", True, False),
+    ("trim-tail", r"(?:/(?:shortcut|login|index\.html))?/*$", "", True, False),
+    ("trim-ip-dot", r"^((?:https?://)?\d+(?:\.\d+){3})\.+$", "$1", True, False),
+)
+
+_SCHEME_ONLY_STRIP_PATTERN = r"^https?:/*"
+_ICU_BACKREF_RE = re.compile(r"\$(\d+)")
+
+
+def _apply_replacement_rules(text: str, rules: tuple[tuple[str, str, str, bool, bool], ...]) -> str:
+    """Apply ordered literal/regex replacements mirroring Shortcuts Replace Text."""
+    out = text
+    for _, find, repl, is_regex, case_sensitive in rules:
+        if is_regex:
+            flags = 0 if case_sensitive else re.IGNORECASE
+            py_repl = _ICU_BACKREF_RE.sub(r"\\g<\1>", repl)
+            out = re.sub(find, py_repl, out, flags=flags)
+        elif case_sensitive:
+            out = out.replace(find, repl)
+        else:
+            out = re.sub(re.escape(find), lambda _: repl, out, flags=re.IGNORECASE)
+    return out
+
+
+def sanitize_shortcut_token(raw: str) -> str:
+    """Strip stray whitespace, newlines, and zero-width chars from an API token."""
+    return re.sub(WHITESPACE_STRIP_PATTERN, "", raw or "")
+
+
+def normalize_server_base_url(raw: str) -> str:
+    """Clean a pasted XDL server URL and default bare hosts/IPs to http://."""
+    cleaned = _apply_replacement_rules(raw or "", SERVER_URL_REPLACEMENTS)
+    host_only = re.sub(_SCHEME_ONLY_STRIP_PATTERN, "", cleaned, flags=re.IGNORECASE)
+    if not host_only:
+        return ""
+    if "://" in cleaned:
+        return cleaned
+    return f"http://{cleaned}"
 
 
 def _uid(name: str) -> str:
@@ -51,33 +103,60 @@ def _token_attachment(value: dict) -> dict:
     }
 
 
-def _token_string_single(attachment: dict) -> dict:
+def _token_string_parts(*parts: str | dict) -> dict:
+    """Build WFTextTokenString from literal strings and attachment dicts with UTF-16 ranges."""
+    buf: list[str] = []
+    attachments: dict[str, dict] = {}
+    utf16_offset = 0
+    for part in parts:
+        if isinstance(part, dict):
+            attachments[f"{{{utf16_offset}, 1}}"] = part
+            buf.append("\ufffc")
+            utf16_offset += 1
+        elif part:
+            buf.append(part)
+            utf16_offset += len(part.encode("utf-16-le")) // 2
     return {
         "Value": {
-            "attachmentsByRange": {"{0, 1}": attachment},
-            "string": "\ufffc",
+            "attachmentsByRange": attachments,
+            "string": "".join(buf),
         },
         "WFSerializationType": "WFTextTokenString",
     }
+
+
+def _token_string_single(attachment: dict) -> dict:
+    return _token_string_parts(attachment)
 
 
 def _token_string_with_suffix(attachment: dict, suffix: str) -> dict:
-    return {
-        "Value": {
-            "attachmentsByRange": {"{0, 1}": attachment},
-            "string": "\ufffc" + suffix,
-        },
-        "WFSerializationType": "WFTextTokenString",
-    }
+    return _token_string_parts(attachment, suffix)
 
 
 def _plain_token_string(text: str) -> dict:
+    return _token_string_parts(text)
+
+
+def _replace_text_action(
+    action_uuid: str,
+    source_attachment: dict,
+    find: str,
+    replace: str,
+    *,
+    regex: bool = True,
+    case_sensitive: bool = False,
+) -> dict:
+    """Build an Apple Shortcuts Replace Text action."""
     return {
-        "Value": {
-            "attachmentsByRange": {},
-            "string": text,
+        "WFWorkflowActionIdentifier": "is.workflow.actions.text.replace",
+        "WFWorkflowActionParameters": {
+            "UUID": action_uuid,
+            "WFInput": _token_string_single(source_attachment),
+            "WFReplaceTextFind": find,
+            "WFReplaceTextReplace": replace,
+            "WFReplaceTextCaseSensitive": case_sensitive,
+            "WFReplaceTextRegularExpression": regex,
         },
-        "WFSerializationType": "WFTextTokenString",
     }
 
 
@@ -113,17 +192,25 @@ def build_shortcut_plist() -> dict:
     """Build the XML-serializable Apple Shortcuts workflow dictionary."""
     u_server = _uid("action-server")
     u_token = _uid("action-token")
-    g_cfg_default = _uid("group-cfg-default")
-    u_cfg_default_end = _uid("action-cfg-default-end")
+    u_tok_clean = _uid("action-tok-clean")
+    u_srv_host_only = _uid("action-srv-host-only")
+    u_srv_sentinel = _uid("action-srv-sentinel")
+    g_cfg_empty = _uid("group-cfg-empty")
+    u_cfg_empty_end = _uid("action-cfg-empty-end")
     g_cfg_scheme = _uid("group-cfg-scheme")
+    u_srv_with_http = _uid("action-srv-with-http")
     u_cfg_scheme_end = _uid("action-cfg-scheme-end")
     u_inspect_url = _uid("action-inspect-url")
     u_inspect = _uid("action-inspect")
     u_inspect_dict = _uid("action-inspect-dict")
     u_status = _uid("action-status")
+    u_status_sentinel = _uid("action-status-sentinel")
     g_err = _uid("group-err")
     u_err_title = _uid("action-err-title")
     u_err_msg = _uid("action-err-msg")
+    u_err_msg_sentinel = _uid("action-err-msg-sentinel")
+    g_err_fallback = _uid("group-err-fallback")
+    u_err_fallback_end = _uid("action-err-fallback-end")
     u_err_end = _uid("action-err-end")
     u_is_quote = _uid("action-is-quote")
     g_quote = _uid("group-quote")
@@ -142,31 +229,34 @@ def build_shortcut_plist() -> dict:
     u_submit_dict = _uid("action-submit-dict")
     u_sub_title = _uid("action-sub-title")
     u_sub_msg = _uid("action-sub-msg")
+    u_sub_msg_sentinel = _uid("action-sub-msg-sentinel")
+    g_sub_fallback = _uid("group-sub-fallback")
+    u_sub_fallback_end = _uid("action-sub-fallback-end")
 
-    actions = [
-        # 0: Comment guiding Server Base URL setup
+    actions: list[dict] = [
+        # Comment guiding Server Base URL setup
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.comment",
             "WFWorkflowActionParameters": {
-                "WFCommentActionText": "① 粘贴 XDL 服务器地址（含 http:// 或 https://，例如 http://1.2.3.4:8765）",
+                "WFCommentActionText": "① 粘贴 XDL 服务器地址（可直接填纯 IP 如 1.2.3.4，默认自动补 http://；已配 HTTPS 证书的域名请填 https://域名）",
             },
         },
-        # 1: Server Base URL
+        # Server Base URL (starts blank so HTTP-only IPs never hit HTTPS port 443)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.gettext",
             "WFWorkflowActionParameters": {
                 "UUID": u_server,
-                "WFTextActionText": "https://",
+                "WFTextActionText": "",
             },
         },
-        # 2: Comment guiding Shortcut API Token setup
+        # Comment guiding Shortcut API Token setup
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.comment",
             "WFWorkflowActionParameters": {
                 "WFCommentActionText": "② 粘贴 Shortcut API Token（在 XDL 网页端「iOS 快捷指令」一键复制；免密码模式留空）",
             },
         },
-        # 3: Shortcut API Token
+        # Shortcut API Token
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.gettext",
             "WFWorkflowActionParameters": {
@@ -174,15 +264,65 @@ def build_shortcut_plist() -> dict:
                 "WFTextActionText": "",
             },
         },
-        # 4..7: Early-exit if Server Base URL is still the unconfigured default "https://"
+    ]
+
+    # Sanitize Server Base URL via ordered Replace Text pipeline
+    prev_srv_uuid = u_server
+    prev_srv_output = "文本"
+    for suffix, find, repl, is_regex, case_sensitive in SERVER_URL_REPLACEMENTS:
+        next_uuid = _uid(f"action-srv-{suffix}")
+        actions.append(
+            _replace_text_action(
+                next_uuid,
+                _action_output(prev_srv_uuid, prev_srv_output),
+                find,
+                repl,
+                regex=is_regex,
+                case_sensitive=case_sensitive,
+            )
+        )
+        prev_srv_uuid = next_uuid
+        prev_srv_output = "更新后的文本"
+    u_srv_clean = prev_srv_uuid
+
+    actions.extend([
+        # Strip whitespace/newlines from API Token
+        _replace_text_action(
+            u_tok_clean,
+            _action_output(u_token, "文本"),
+            WHITESPACE_STRIP_PATTERN,
+            "",
+            regex=True,
+            case_sensitive=False,
+        ),
+        # Check empty or scheme-only ("", "http://", "https://") using bracket sentinel
+        _replace_text_action(
+            u_srv_host_only,
+            _action_output(u_srv_clean, "更新后的文本"),
+            _SCHEME_ONLY_STRIP_PATTERN,
+            "",
+            regex=True,
+            case_sensitive=False,
+        ),
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.gettext",
+            "WFWorkflowActionParameters": {
+                "UUID": u_srv_sentinel,
+                "WFTextActionText": _token_string_parts(
+                    "[",
+                    _action_output(u_srv_host_only, "更新后的文本"),
+                    "]",
+                ),
+            },
+        },
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
-                "GroupingIdentifier": g_cfg_default,
+                "GroupingIdentifier": g_cfg_empty,
                 "WFCondition": 4,
-                "WFConditionalActionString": "https://",
+                "WFConditionalActionString": "[]",
                 "WFControlFlowMode": 0,
-                "WFInput": _conditional_string_input(u_server, "文本"),
+                "WFInput": _conditional_string_input(u_srv_sentinel, "文本"),
             },
         },
         {
@@ -190,7 +330,7 @@ def build_shortcut_plist() -> dict:
             "WFWorkflowActionParameters": {
                 "WFNotificationActionSound": True,
                 "WFNotificationActionTitle": "XDL 下载尚未配置",
-                "WFNotificationActionBody": "请点快捷指令右上角「…」进入编辑，在顶部文本框粘贴服务器地址（含 http:// 或 https://）与 Token",
+                "WFNotificationActionBody": "请点快捷指令右上角「…」进入编辑，在顶部第 1 个文本框粘贴服务器地址（如 1.2.3.4 或 http://1.2.3.4），第 2 个框粘贴 Token",
             },
         },
         {
@@ -200,33 +340,52 @@ def build_shortcut_plist() -> dict:
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
-                "GroupingIdentifier": g_cfg_default,
-                "UUID": u_cfg_default_end,
+                "GroupingIdentifier": g_cfg_empty,
+                "UUID": u_cfg_empty_end,
                 "WFControlFlowMode": 2,
             },
         },
-        # 8..11: Early-exit if Server Base URL is missing "://"
+        # Auto-prepend http:// when scheme "://" is omitted; keep explicit http:// or https://
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
                 "GroupingIdentifier": g_cfg_scheme,
-                "WFCondition": 999,
+                "WFCondition": 99,
                 "WFConditionalActionString": "://",
                 "WFControlFlowMode": 0,
-                "WFInput": _conditional_string_input(u_server, "文本"),
+                "WFInput": _conditional_string_input(u_srv_clean, "更新后的文本"),
             },
         },
         {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
+            "WFWorkflowActionIdentifier": "is.workflow.actions.setvariable",
             "WFWorkflowActionParameters": {
-                "WFNotificationActionSound": True,
-                "WFNotificationActionTitle": "XDL 服务器地址格式错误",
-                "WFNotificationActionBody": "请在快捷指令顶部第一个文本框填写完整地址（必须包含 http:// 或 https://）",
+                "WFVariableName": "serverBase",
+                "WFInput": _token_attachment(_action_output(u_srv_clean, "更新后的文本")),
             },
         },
         {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.exit",
-            "WFWorkflowActionParameters": {},
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": g_cfg_scheme,
+                "WFControlFlowMode": 1,
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.gettext",
+            "WFWorkflowActionParameters": {
+                "UUID": u_srv_with_http,
+                "WFTextActionText": _token_string_parts(
+                    "http://",
+                    _action_output(u_srv_clean, "更新后的文本"),
+                ),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.setvariable",
+            "WFWorkflowActionParameters": {
+                "WFVariableName": "serverBase",
+                "WFInput": _token_attachment(_action_output(u_srv_with_http, "文本")),
+            },
         },
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
@@ -236,18 +395,18 @@ def build_shortcut_plist() -> dict:
                 "WFControlFlowMode": 2,
             },
         },
-        # 12: Build Inspect URL explicitly to avoid Rich Text coercion errors
+        # Build Inspect URL explicitly to avoid Rich Text coercion errors
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.url",
             "WFWorkflowActionParameters": {
                 "UUID": u_inspect_url,
                 "WFURLActionURL": _token_string_with_suffix(
-                    _action_output(u_server, "文本"),
+                    _variable_ref("serverBase"),
                     "/api/shortcut/inspect",
                 ),
             },
         },
-        # 13: POST /api/shortcut/inspect
+        # POST /api/shortcut/inspect
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.downloadurl",
             "WFWorkflowActionParameters": {
@@ -259,7 +418,7 @@ def build_shortcut_plist() -> dict:
                 "WFHTTPHeaders": {
                     "Value": {
                         "WFDictionaryFieldValueItems": [
-                            _dict_item_token("X-XDL-Token", _action_output(u_token, "文本")),
+                            _dict_item_token("X-XDL-Token", _action_output(u_tok_clean, "更新后的文本")),
                         ]
                     },
                     "WFSerializationType": "WFDictionaryFieldValue",
@@ -274,7 +433,7 @@ def build_shortcut_plist() -> dict:
                 },
             },
         },
-        # 14: Parse JSON response as Dictionary
+        # Parse JSON response as Dictionary
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.detect.dictionary",
             "WFWorkflowActionParameters": {
@@ -282,7 +441,7 @@ def build_shortcut_plist() -> dict:
                 "WFInput": _token_attachment(_action_output(u_inspect, "URL 的内容")),
             },
         },
-        # 15: Read inspect status
+        # Read inspect status and guard against any non-"ok" / non-JSON / HTML error response
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.getvalueforkey",
             "WFWorkflowActionParameters": {
@@ -292,15 +451,25 @@ def build_shortcut_plist() -> dict:
                 "WFInput": _token_attachment(_action_output(u_inspect_dict, "词典")),
             },
         },
-        # 16..21: If inspect failed ("status" == "error"), notify & stop early
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.gettext",
+            "WFWorkflowActionParameters": {
+                "UUID": u_status_sentinel,
+                "WFTextActionText": _token_string_parts(
+                    "[",
+                    _action_output(u_status, "词典值"),
+                    "]",
+                ),
+            },
+        },
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
                 "GroupingIdentifier": g_err,
-                "WFCondition": 4,
-                "WFConditionalActionString": "error",
+                "WFCondition": 5,
+                "WFConditionalActionString": "[ok]",
                 "WFControlFlowMode": 0,
-                "WFInput": _conditional_string_input(u_status, "词典值"),
+                "WFInput": _conditional_string_input(u_status_sentinel, "文本"),
             },
         },
         {
@@ -322,11 +491,59 @@ def build_shortcut_plist() -> dict:
             },
         },
         {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.gettext",
+            "WFWorkflowActionParameters": {
+                "UUID": u_err_msg_sentinel,
+                "WFTextActionText": _token_string_parts(
+                    "[",
+                    _action_output(u_err_msg, "词典值"),
+                    "]",
+                ),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": g_err_fallback,
+                "WFCondition": 4,
+                "WFConditionalActionString": "[]",
+                "WFControlFlowMode": 0,
+                "WFInput": _conditional_string_input(u_err_msg_sentinel, "文本"),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
+            "WFWorkflowActionParameters": {
+                "WFNotificationActionSound": True,
+                "WFNotificationActionTitle": "XDL 服务器响应异常",
+                "WFNotificationActionBody": _token_string_parts(
+                    "无法解析 ",
+                    _variable_ref("serverBase"),
+                    " 的返回内容，请检查服务器地址、协议(http/https)与服务端状态",
+                ),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": g_err_fallback,
+                "WFControlFlowMode": 1,
+            },
+        },
+        {
             "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
             "WFWorkflowActionParameters": {
                 "WFNotificationActionSound": True,
                 "WFNotificationActionTitle": _token_string_single(_action_output(u_err_title, "词典值")),
                 "WFNotificationActionBody": _token_string_single(_action_output(u_err_msg, "词典值")),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": g_err_fallback,
+                "UUID": u_err_fallback_end,
+                "WFControlFlowMode": 2,
             },
         },
         {
@@ -341,7 +558,7 @@ def build_shortcut_plist() -> dict:
                 "WFControlFlowMode": 2,
             },
         },
-        # 22: Read isQuote ("yes" | "no")
+        # Read isQuote ("yes" | "no")
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.getvalueforkey",
             "WFWorkflowActionParameters": {
@@ -351,7 +568,7 @@ def build_shortcut_plist() -> dict:
                 "WFInput": _token_attachment(_action_output(u_inspect_dict, "词典")),
             },
         },
-        # 23..30: If Quote Tweet, show 2-option scope picker; otherwise set empty scope
+        # If Quote Tweet, show 2-option scope picker; otherwise set empty scope
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
@@ -415,7 +632,7 @@ def build_shortcut_plist() -> dict:
                 "WFControlFlowMode": 2,
             },
         },
-        # 31..32: Prompt video duration limit options (images always included)
+        # Prompt video duration limit options (images always included)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.getvalueforkey",
             "WFWorkflowActionParameters": {
@@ -433,7 +650,7 @@ def build_shortcut_plist() -> dict:
                 "WFInput": _token_attachment(_action_output(u_dur_opts, "词典值")),
             },
         },
-        # 33..39: If "自定义时长" chosen, ask user for custom duration text
+        # If "自定义时长" chosen, ask user for custom duration text
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
@@ -488,18 +705,18 @@ def build_shortcut_plist() -> dict:
                 "WFControlFlowMode": 2,
             },
         },
-        # 40: Build Submit URL explicitly to avoid Rich Text coercion errors
+        # Build Submit URL explicitly to avoid Rich Text coercion errors
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.url",
             "WFWorkflowActionParameters": {
                 "UUID": u_submit_url,
                 "WFURLActionURL": _token_string_with_suffix(
-                    _action_output(u_server, "文本"),
+                    _variable_ref("serverBase"),
                     "/api/shortcut/submit",
                 ),
             },
         },
-        # 41: POST /api/shortcut/submit
+        # POST /api/shortcut/submit
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.downloadurl",
             "WFWorkflowActionParameters": {
@@ -511,7 +728,7 @@ def build_shortcut_plist() -> dict:
                 "WFHTTPHeaders": {
                     "Value": {
                         "WFDictionaryFieldValueItems": [
-                            _dict_item_token("X-XDL-Token", _action_output(u_token, "文本")),
+                            _dict_item_token("X-XDL-Token", _action_output(u_tok_clean, "更新后的文本")),
                         ]
                     },
                     "WFSerializationType": "WFDictionaryFieldValue",
@@ -529,7 +746,7 @@ def build_shortcut_plist() -> dict:
                 },
             },
         },
-        # 42..45: Parse submit response and show notification
+        # Parse submit response and show notification with non-JSON fallback
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.detect.dictionary",
             "WFWorkflowActionParameters": {
@@ -556,6 +773,46 @@ def build_shortcut_plist() -> dict:
             },
         },
         {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.gettext",
+            "WFWorkflowActionParameters": {
+                "UUID": u_sub_msg_sentinel,
+                "WFTextActionText": _token_string_parts(
+                    "[",
+                    _action_output(u_sub_msg, "词典值"),
+                    "]",
+                ),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": g_sub_fallback,
+                "WFCondition": 4,
+                "WFConditionalActionString": "[]",
+                "WFControlFlowMode": 0,
+                "WFInput": _conditional_string_input(u_sub_msg_sentinel, "文本"),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
+            "WFWorkflowActionParameters": {
+                "WFNotificationActionSound": True,
+                "WFNotificationActionTitle": "XDL 提交响应异常",
+                "WFNotificationActionBody": _token_string_parts(
+                    "提交到 ",
+                    _variable_ref("serverBase"),
+                    " 时未收到有效 JSON，请打开 XDL 网页端确认任务状态",
+                ),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": g_sub_fallback,
+                "WFControlFlowMode": 1,
+            },
+        },
+        {
             "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
             "WFWorkflowActionParameters": {
                 "WFNotificationActionSound": True,
@@ -563,7 +820,15 @@ def build_shortcut_plist() -> dict:
                 "WFNotificationActionBody": _token_string_single(_action_output(u_sub_msg, "词典值")),
             },
         },
-    ]
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": g_sub_fallback,
+                "UUID": u_sub_fallback_end,
+                "WFControlFlowMode": 2,
+            },
+        },
+    ])
 
     return {
         "WFQuickActionSurfaces": [],

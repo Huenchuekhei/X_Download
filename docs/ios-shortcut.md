@@ -14,8 +14,8 @@
 2. 点击页面上的 **一键获取 XDL 快捷指令**，在 Safari 下载提示中选择 **下载** → 点下载栏打开 **XDL下载.shortcut** → 直接点 **添加快捷指令**。
 3. **粘贴服务器地址与 Token**：
    - 在「快捷指令」App 中点击 **XDL下载** 右上角 **`…`** 进入编辑；
-   - 第 1 个「文本」框：粘贴你的 **XDL 服务器地址**（含 `http://` 或 `https://`，如 `https://你的域名` 或 `http://1.2.3.4:8765`，在安装页或控制台均可一键复制）；
-   - 第 2 个「文本」框：粘贴 **Shortcut API Token**（登录 XDL 网页端，在「iOS 快捷指令」卡片复制；若服务器为无密码本地模式留空即可），然后点 **完成**。
+   - 第 1 个「文本」框（默认留空）：直接粘贴你的 **XDL 服务器地址**（可直接填纯 IP 或域名如 `1.2.3.4`、`1.2.3.4:8765`，快捷指令会自动补 `http://`；若服务器已配 HTTPS 证书则填 `https://你的域名`；多粘贴的空格、换行、全角标点、末尾 `/` 或误拼接的 `https://http://` 都会自动清洗）；
+   - 第 2 个「文本」框：粘贴 **Shortcut API Token**（登录 XDL 网页端，在「iOS 快捷指令」卡片复制；若服务器为无密码本地模式留空即可，多余空白与换行也会自动清理），然后点 **完成**。
    > 注：`WFWorkflowImportQuestions` 已刻意留空，因为 iOS 18.5+ / iOS 26 的「快捷指令」在导入提问页回答完毕后点击“添加快捷指令”存在系统级卡死 Bug；改为添加后直接在顶部两个文本框配置即可稳定添加。
 4. **开始使用**：
    - 在 iPhone 的 X App 打开任意推文或博主主页 → 点 **分享 → XDL 下载**；
@@ -66,3 +66,14 @@ curl -sS -X POST https://DOMAIN/api/shortcut/inspect \
 - `GET /shortcut/XDL.shortcut`：直接下载 Apple 已签名的 `.shortcut` 安装包（亦可在登录后访问 `/api/shortcut/download`）
 - `POST /api/shortcut/inspect` / `POST /api/shortcut/submit`：需有效登录 Cookie 或 `X-XDL-Token` / `Authorization: Bearer` 令牌
 - `GET /api/shortcut/config` / `POST /api/shortcut/token/rotate`：需 Web 管理员登录态
+
+---
+
+## 四、常见报错排查
+
+| 报错提示 | 常见原因 | 解决方法 |
+| :--- | :--- | :--- |
+| **协议错误 / 未能完成该操作。协议错误** | 服务器仅开放 HTTP（如裸 IP 80/8765 端口未配置 SSL 证书），却在地址中写了 `https://`。 | 将第 1 个文本框改为 `http://你的IP` 或直接填纯 IP（新版快捷指令会自动补 `http://`），切勿改成 `https://`。 |
+| **未能找到使用指定主机名的服务器** | 1. 旧版快捷指令第 1 个文本框首尾或中间误粘贴了换行、空格、全角标点或重复前缀（如 `https://http://...`、`http:/...`、IP 末尾多点 `.`）；<br>2. iPhone 开启了 VPN / 代理分流或安全工具拦截了对纯 IP 的直连请求。 | 1. 重新下载安装最新版 `.shortcut`，第 1 个文本框仅保留 `1.2.3.4` 或 `http://1.2.3.4`；<br>2. 先在 iPhone Safari 打开 `http://你的服务器IP/api/health` 确认返回 `{"ok":true}`；若走代理工具失败，将服务器 IP 加入代理直连/绕过规则。 |
+| **XDL 认证失败** | 第 2 个文本框的 `Shortcut API Token` 缺失、已重置或与网页端不一致。 | 登录 XDL 网页端 →「设置 → iOS 快捷指令」复制最新 Token 粘贴到第 2 个文本框（若已在截图或聊天中泄露旧 Token，请先点「重置 Token」）。 |
+| **XDL 服务器响应异常** | 服务端反向代理（Nginx）返回 502/404 HTML 页，或端口不可达。 | 检查服务器 XDL 进程与反向代理运行状态，并在本地或控制台先运行「在线测试链接识别」。 |
