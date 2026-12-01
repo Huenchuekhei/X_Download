@@ -3964,9 +3964,13 @@ function copyTextWithToast(text, okMsg) {
   }
 }
 
+function normalizeShortcutOrigin(raw) {
+  return String(raw || "").trim().replace(/\/+$/, "");
+}
+
 function applyShortcutConfig(data) {
   if (!data) return;
-  const origin = window.location.origin || "";
+  const origin = normalizeShortcutOrigin(window.location.origin);
   const dlBtn = $("btn-download-shortcut");
   if (dlBtn) {
     const notReady = data.shortcutFileReady === false;
@@ -3974,6 +3978,14 @@ function applyShortcutConfig(data) {
     dlBtn.classList.toggle("is-disabled", notReady);
     dlBtn.setAttribute("aria-disabled", notReady ? "true" : "false");
     dlBtn.textContent = notReady ? "安装包尚未构建（见下方手动步骤）" : "一键获取 XDL 快捷指令（.shortcut）";
+  }
+  const httpHint = $("shortcut-http-hint");
+  if (httpHint) {
+    const isHttp = window.location.protocol === "http:";
+    httpHint.textContent = isHttp
+      ? "当前站点通过 HTTP 访问，请直接点击「复制服务器地址」或仅填写纯 IP（快捷指令会自动补 http://），切勿手动改成 https://，否则 iOS 会报「协议错误」。"
+      : "";
+    httpHint.classList.toggle("hidden", !isHttp);
   }
   if ($("shortcut-inspect-url")) $("shortcut-inspect-url").textContent = `${origin}${data.inspectPath || "/api/shortcut/inspect"}`;
   if ($("shortcut-submit-url")) $("shortcut-submit-url").textContent = `${origin}${data.submitPath || "/api/shortcut/submit"}`;
@@ -4040,10 +4052,11 @@ function bindShortcutEvents() {
     copyTextWithToast(token, "Shortcut API Token 已复制");
   });
   $("btn-copy-shortcut-link")?.addEventListener("click", () => {
-    copyTextWithToast(`${window.location.origin || ""}/shortcut`, "一键安装链接已复制，在 iPhone Safari 打开即可");
+    const origin = normalizeShortcutOrigin(window.location.origin);
+    copyTextWithToast(`${origin}/shortcut`, "一键安装链接已复制，在 iPhone Safari 打开即可");
   });
   $("btn-copy-shortcut-origin")?.addEventListener("click", () => {
-    copyTextWithToast(window.location.origin || "", "服务器地址已复制");
+    copyTextWithToast(normalizeShortcutOrigin(window.location.origin), "服务器地址已复制");
   });
 
   let rotateArmTimer = null;
