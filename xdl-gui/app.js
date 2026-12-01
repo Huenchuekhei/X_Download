@@ -559,6 +559,13 @@ function findMediaRowByKeyOrFile(key, user, filename) {
 
 const mqTablet = window.matchMedia("(min-width: 640px) and (max-width: 1023px)");
 
+function syncOverlayScrollLock() {
+  const overlays = [els.mediaModal, els.trafficModal, els.trashModal, els.closeModal, els.drawer];
+  const anyOpen = overlays.some((el) => el && !el.classList.contains("hidden"))
+    || document.body.classList.contains("sidebar-open");
+  document.body.classList.toggle("modal-open", anyOpen);
+}
+
 function syncSidebarInert() {
   const sidebar = $("app-sidebar");
   if (!sidebar) return;
@@ -571,6 +578,7 @@ function openSidebarDrawer() {
   $("sidebar-backdrop")?.classList.remove("hidden");
   $("btn-sidebar-toggle")?.setAttribute("aria-expanded", "true");
   syncSidebarInert();
+  syncOverlayScrollLock();
   $("btn-sidebar-close")?.focus();
 }
 
@@ -580,6 +588,7 @@ function closeSidebarDrawer() {
   $("sidebar-backdrop")?.classList.add("hidden");
   $("btn-sidebar-toggle")?.setAttribute("aria-expanded", "false");
   syncSidebarInert();
+  syncOverlayScrollLock();
   if (wasOpen && mqTablet.matches) $("btn-sidebar-toggle")?.focus();
 }
 
@@ -748,6 +757,7 @@ async function openTrafficModal() {
   if ($("traffic-direction")) $("traffic-direction").value = t.direction || state.settings.trafficDirection || "outbound";
   if ($("traffic-reset-day")) $("traffic-reset-day").value = String(t.resetDay ?? state.settings.trafficResetDay ?? 1);
   els.trafficModal?.classList.remove("hidden");
+  syncOverlayScrollLock();
   $("traffic-modal-close")?.focus();
 }
 
@@ -756,6 +766,7 @@ function closeTrafficModal() {
   const ret = trafficReturnFocus;
   trafficReturnFocus = null;
   els.trafficModal?.classList.add("hidden");
+  syncOverlayScrollLock();
   if (wasOpen) restoreFocus(ret);
 }
 
@@ -1294,6 +1305,7 @@ function openMediaModal(row, sourceList) {
   $("media-modal-next").disabled = idx < 0 || idx >= list.length - 1;
 
   els.mediaModal.classList.remove("hidden");
+  syncOverlayScrollLock();
   $("media-modal-close").focus();
 }
 
@@ -1313,6 +1325,7 @@ function closeMediaModal() {
   $("media-stage").innerHTML = "";
   currentMediaPreview = null;
   els.mediaModal.classList.add("hidden");
+  syncOverlayScrollLock();
   if (wasOpen) restoreFocus(returnFocus);
 }
 
@@ -1328,6 +1341,7 @@ function openTrashModal(row) {
     localChk.checked = Boolean(row.localExists);
   }
   els.trashModal?.classList.remove("hidden");
+  syncOverlayScrollLock();
   $("btn-trash-cancel")?.focus();
 }
 
@@ -1337,6 +1351,7 @@ function closeTrashModal() {
   trashReturnFocus = null;
   pendingTrashRow = null;
   els.trashModal?.classList.add("hidden");
+  syncOverlayScrollLock();
   if (wasOpen) restoreFocus(ret);
 }
 
@@ -2540,6 +2555,7 @@ function openDrawer(id) {
   renderDrawer(item);
   els.drawer.classList.remove("hidden");
   els.drawerBackdrop.classList.remove("hidden");
+  syncOverlayScrollLock();
   $("drawer-close").focus();
   api(`/api/history?user=${encodeURIComponent(item.user)}&limit=50`)
     .then((data) => {
@@ -2573,6 +2589,7 @@ function openFailureDrawer(failure) {
     </div>`;
   els.drawer.classList.remove("hidden");
   els.drawerBackdrop.classList.remove("hidden");
+  syncOverlayScrollLock();
   $("drawer-close").focus();
 }
 
@@ -2679,6 +2696,7 @@ function openCloudSyncDrawer() {
   refreshCloudSyncDrawer();
   els.drawer.classList.remove("hidden");
   els.drawerBackdrop.classList.remove("hidden");
+  syncOverlayScrollLock();
   $("drawer-close").focus();
 }
 
@@ -2690,6 +2708,7 @@ function closeDrawer() {
   drawerId = null;
   els.drawer.classList.add("hidden");
   els.drawerBackdrop.classList.add("hidden");
+  syncOverlayScrollLock();
   if (wasOpen) restoreFocus(returnFocus);
 }
 
@@ -2698,6 +2717,7 @@ function closeDrawer() {
 function openQuitModal() {
   if (els.closeModal.classList.contains("hidden")) quitReturnFocus = document.activeElement;
   els.closeModal.classList.remove("hidden");
+  syncOverlayScrollLock();
   $("btn-modal-cancel").focus();
 }
 
@@ -2706,6 +2726,7 @@ function closeQuitModal() {
   const returnFocus = quitReturnFocus;
   quitReturnFocus = null;
   els.closeModal.classList.add("hidden");
+  syncOverlayScrollLock();
   if (wasOpen) restoreFocus(returnFocus);
 }
 
