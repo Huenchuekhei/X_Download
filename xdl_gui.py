@@ -9,6 +9,7 @@ import concurrent.futures
 import configparser
 import ctypes
 import getpass
+import inspect
 import json
 import mimetypes
 import os
@@ -47,7 +48,7 @@ STATE_FILE = xdl.XDL_HOME / "gui_state.json"
 AUTH_FILE = xdl.XDL_HOME / "auth.json"
 AUTH_DB_FILE = xdl.XDL_HOME / "auth.sqlite3"
 RCLONE_CONFIG_FILE = xdl.XDL_HOME / "rclone.conf"
-CLOUD_TARGET_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}:[A-Za-z0-9_./-]{0,128}$")
+CLOUD_TARGET_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}:(?!.*\.\.)[\w./@-]{0,128}$")
 CLOUD_SYNC_PROFILES = {
     "conservative": {
         "label": "省内存",
@@ -295,7 +296,38 @@ FILE_RE = re.compile(
     r"(?:[ T]\d{2}[:_-]\d{2}[:_-]\d{2})?_(\d{15,20})_(\d+)\.([A-Za-z0-9]+)"
 )
 USER_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+MONTH_FOLDER_RE = re.compile(r"^\d{4}-\d{2}$")
 MEDIA_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,120}$")
+
+_FALLBACK_REDACT_PATTERNS = (
+    (re.compile(r"(?i)\b(auth_token|ct0)\s*=\s*([^\s;&'\"]+)"), r"\1=[REDACTED]"),
+    (re.compile(r"\bcb_[A-Za-z0-9_-]{8,}\b"), "cb_[REDACTED]"),
+    (re.compile(r"(?i)\b((?:https?|socks5h?|socks5)://)([^:/\s@]+):([^@/\s]+)@"), r"\1\2:[REDACTED]@"),
+)
+
+
+def _redact_log_text(text: str) -> str:
+    """Scrub secrets/credentials via xdl.redact when available, with regex fallback."""
+    raw = str(text)
+    try:
+        from xdl.redact import redact_text  # type: ignore
+        return redact_text(raw)
+    except Exception:
+        pass
+    scrubbed = raw
+    for pat, repl in _FALLBACK_REDACT_PATTERNS:
+        scrubbed = pat.sub(repl, scrubbed)
+    return scrubbed
+
+
+def _parse_drive_user_folder_name(name: str) -> tuple[str, bool]:
+    """Parse legacy `username` or new `@username` folder names into (username, is_at_folder)."""
+    raw = str(name or "").strip()
+    is_at = raw.startswith("@")
+    uname = raw[1:] if is_at else raw
+    if uname and USER_RE.fullmatch(uname):
+        return uname, is_at
+    return "", False
 VIRTUAL_IFACE_PREFIXES = ("docker", "veth", "br-", "virbr", "cni", "flannel", "tailscale", "wg")
 REASON_LABELS = {
     "timeout": "连接超时",
@@ -935,6 +967,7 @@ class AppState:
         self.cloud_folder_url: str = ""
         self.cloud_folder_target: str = ""
         self.cloud_user_folders: dict[str, str] = {}
+        self._cloud_at_user_folders: set[str] = set()
         self.cloud_quota: dict | None = None
         self.traffic_state: dict = self._default_traffic_state()
         self._traffic_sampled_mono: float = 0.0
@@ -1174,6 +1207,7 @@ class AppState:
                 break
 
     def add_log(self, level: str, text: str, user: str | None = None) -> dict:
+        scrubbed_text = _redact_log_text(text)
         with self.lock:
             self.last_activity = time.monotonic()
             self.log_seq += 1
@@ -1182,7 +1216,7 @@ class AppState:
                 "ts": time.strftime("%H:%M:%S"),
                 "level": level or "info",
                 "user": user or "",
-                "text": str(text),
+                "text": scrubbed_text,
             }
             self.log_entries.append(entry)
             return entry
@@ -1769,9 +1803,70 @@ class AppState:
 
     # ---------- queue ----------
 
+    def _mirror_to_distributed_queue(
+        self,
+        username: str,
+        tweet_id: str | None = None,
+        tweet_url: str | None = None,
+    ) -> bool:
+        """Mirror GUI/Shortcut enqueue operations to the distributed SQLite queue when enabled."""
+        if os.environ.get("XDL_QUEUE_BRIDGE", "").strip().lower() not in {"1", "true", "yes"}:
+            return False
+        clean_user = str(username or "").strip().lstrip("@")
+        if not clean_user or not USER_RE.fullmatch(clean_user):
+            return False
+        try:
+            from xdl.config import load_config  # type: ignore
+            from xdl.db import QueueStore  # type: ignore
+        except Exception:
+            return False
+
+        store = None
+        try:
+            cfg = load_config()
+            store = QueueStore(cfg.queue_db_path)
+
+            def _call_compatible(fn, candidate_kwargs: dict):
+                sig = inspect.signature(fn)
+                params = sig.parameters
+                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    return fn(**candidate_kwargs)
+                return fn(**{k: v for k, v in candidate_kwargs.items() if k in params})
+
+            upsert_params = inspect.signature(store.upsert_account).parameters
+            if "username" in upsert_params:
+                _call_compatible(store.upsert_account, {"username": clean_user})
+            else:
+                store.upsert_account(clean_user)
+
+            if tweet_id:
+                clean_tid = str(tweet_id).strip()
+                clean_url = str(tweet_url or "").strip() or f"https://x.com/{clean_user}/status/{clean_tid}"
+                _call_compatible(
+                    store.enqueue_tweet_task,
+                    {
+                        "username": clean_user,
+                        "tweet_id": clean_tid,
+                        "tweet_url": clean_url,
+                        "url": clean_url,
+                        "source": "shortcut",
+                    },
+                )
+            return True
+        except Exception as exc:
+            self.add_log("warn", f"[queue-bridge] 同步分布式队列失败: {exc}", user=clean_user)
+            return False
+        finally:
+            if store is not None and hasattr(store, "close"):
+                try:
+                    store.close()
+                except Exception:
+                    pass
+
     def add_users(self, users: list[str]) -> dict:
         added = 0
         skipped = 0
+        added_users: list[str] = []
         with self.lock:
             existing = {
                 item["user"].lower()
@@ -1811,11 +1906,14 @@ class AppState:
                 self.queue.append(item)
                 self.next_id += 1
                 existing.add(user.lower())
+                added_users.append(user)
                 added += 1
             if added:
                 self.add_log("info", f"已加入 {added} 个账号到下载队列")
             self.mark_dirty()
-            return {"added": added, "skipped": skipped}
+        for uname in added_users:
+            self._mirror_to_distributed_queue(uname)
+        return {"added": added, "skipped": skipped}
 
     def remove_items(self, ids: list[int]) -> None:
         wanted = {int(value) for value in ids}
@@ -3072,8 +3170,13 @@ class AppState:
                     user=target_user,
                 )
                 self.mark_dirty()
+            self._mirror_to_distributed_queue(
+                target_user,
+                tweet_id=single_tweet_id,
+                tweet_url=single_url,
+            )
         else:
-            self.add_users([target_user])
+            add_res = self.add_users([target_user])
             with self.lock:
                 for item in self.queue:
                     if item.get("taskKind", "account") != "tweet" and item["user"].lower() == target_user.lower():
@@ -3092,6 +3195,8 @@ class AppState:
                     user=target_user,
                 )
                 self.mark_dirty()
+            if add_res.get("added", 0) == 0:
+                self._mirror_to_distributed_queue(target_user)
 
         if not was_paused:
             self.start(requeue_done=False, resume_paused=False)
@@ -3707,18 +3812,21 @@ class AppState:
                     break
             return items
 
+        clean_user = user.lstrip("@") if user else None
         file_fields = (
             "nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,"
             "parents,webViewLink,thumbnailLink,videoMediaMetadata)"
         )
         found_user_folders: dict[str, str] = {}
-        user_folders: list[tuple[str, str]] = []
+        found_at_users: set[str] = set()
+        found_plain_users: set[str] = set()
+        user_folders: list[tuple[str, str, str, bool]] = []
         subfolders_queried = False
 
-        def _scan_subfolders(wanted_lower: set[str] | None) -> list[tuple[str, str]]:
+        def _scan_subfolders(wanted_lower: set[str] | None) -> list[tuple[str, str, str, bool]]:
             nonlocal subfolders_queried
             subfolders_queried = True
-            matched: list[tuple[str, str]] = []
+            matched: list[tuple[str, str, str, bool]] = []
             subfolders = _list_folder(
                 root_id,
                 "mimeType = 'application/vnd.google-apps.folder'",
@@ -3727,10 +3835,21 @@ class AppState:
             for folder in subfolders:
                 fname = str(folder.get("name") or "").strip()
                 fid = str(folder.get("id") or "").strip()
-                if fname and fid and USER_RE.fullmatch(fname):
-                    found_user_folders[fname.lower()] = f"https://drive.google.com/drive/folders/{fid}"
-                    if wanted_lower is None or fname.lower() in wanted_lower:
-                        matched.append((fname, fid))
+                if not fname or not fid:
+                    continue
+                uname, is_at = _parse_drive_user_folder_name(fname)
+                if not uname:
+                    continue
+                ukey = uname.lower()
+                folder_url = f"https://drive.google.com/drive/folders/{fid}"
+                if is_at:
+                    found_at_users.add(ukey)
+                    found_user_folders[ukey] = folder_url
+                else:
+                    found_plain_users.add(ukey)
+                    found_user_folders.setdefault(ukey, folder_url)
+                if wanted_lower is None or ukey in wanted_lower:
+                    matched.append((uname, fid, fname, is_at))
             return matched
 
         def _list_folder_for_names(folder_id: str, wanted_names: set[str] | None) -> list[dict]:
@@ -3765,7 +3884,7 @@ class AppState:
                 if not names:
                     continue
                 if k:
-                    expected_by_lower.setdefault(k.lower(), set()).update(names)
+                    expected_by_lower.setdefault(k.lstrip("@").lower(), set()).update(names)
                 else:
                     wanted_root_names = set(names)
             if wanted_root_names is None:
@@ -3773,26 +3892,35 @@ class AppState:
 
             with self.lock:
                 cached_urls = dict(self.cloud_user_folders)
+                cached_at_users = set(getattr(self, "_cloud_at_user_folders", set()))
             missing_users: set[str] = set()
             for u_key in sorted(expected_by_lower):
                 cached_fid = _extract_drive_folder_id(cached_urls.get(u_key))
                 if cached_fid:
                     display_user = next(
-                        (k for k in expected_files_by_user if k and k.lower() == u_key),
+                        (k.lstrip("@") for k in expected_files_by_user if k and k.lstrip("@").lower() == u_key),
                         u_key,
                     )
-                    user_folders.append((display_user, cached_fid))
+                    is_at = u_key in cached_at_users
+                    folder_label = f"@{display_user}" if is_at else display_user
+                    user_folders.append((display_user, cached_fid, folder_label, is_at))
                 else:
                     missing_users.add(u_key)
             if missing_users:
                 user_folders = _scan_subfolders(set(expected_by_lower))
         else:
-            wanted = {user.lower()} if user else None
+            wanted = {clean_user.lower()} if clean_user else None
             user_folders = _scan_subfolders(wanted)
 
         entries: list[dict] = []
 
-        def _append_drive_item(item: dict, item_user: str, parent_fid: str, is_root_flat: bool) -> None:
+        def _append_drive_item(
+            item: dict,
+            item_user: str,
+            parent_fid: str,
+            is_root_flat: bool,
+            rel_dir: str = "",
+        ) -> None:
             file_id = str(item.get("id") or "").strip()
             name = str(item.get("name") or "").strip()
             if not file_id or not name:
@@ -3829,10 +3957,11 @@ class AppState:
                 (bool(item_user) and (output_root / item_user / name).is_file())
                 or (output_root / name).is_file()
             )
+            remote_subdir = rel_dir or item_user
             cloud_remote = (
                 f"{target.rstrip('/')}/{name}"
                 if is_root_flat or not item_user
-                else f"{target.rstrip('/')}/{item_user}/{name}"
+                else f"{target.rstrip('/')}/{remote_subdir}/{name}"
             )
             entries.append({
                 "username": item_user,
@@ -3852,12 +3981,31 @@ class AppState:
                 "localPath": local_path,
             })
 
-        def _fetch_user_folder(pair: tuple[str, str]) -> tuple[str, str, list[dict]]:
-            uname, fid = pair
+        def _fetch_user_folder(
+            spec: tuple[str, str, str, bool],
+        ) -> tuple[str, str, list[tuple[dict, str, str]]]:
+            uname, fid, folder_label, is_at = spec
             wanted_names = expected_by_lower.get(uname.lower()) if expected_files_by_user is not None else None
-            return uname, fid, _list_folder_for_names(fid, wanted_names)
+            results: list[tuple[dict, str, str]] = [
+                (it, fid, folder_label)
+                for it in _list_folder_for_names(fid, wanted_names)
+            ]
+            if is_at:
+                month_subfolders = _list_folder(
+                    fid,
+                    "mimeType = 'application/vnd.google-apps.folder'",
+                    "nextPageToken,files(id,name)",
+                )
+                for mf in month_subfolders:
+                    mname = str(mf.get("name") or "").strip()
+                    mfid = str(mf.get("id") or "").strip()
+                    if mname and mfid and MONTH_FOLDER_RE.fullmatch(mname):
+                        rel_dir = f"{folder_label}/{mname}"
+                        for it in _list_folder_for_names(mfid, wanted_names):
+                            results.append((it, mfid, rel_dir))
+            return uname, fid, results
 
-        fetched_folders: list[tuple[str, str, list[dict]]] = []
+        fetched_folders: list[tuple[str, str, list[tuple[dict, str, str]]]] = []
         total_folders = len(user_folders)
         if progress_cb is not None and total_folders > 0:
             try:
@@ -3867,7 +4015,7 @@ class AppState:
         if len(user_folders) > 1:
             done_folders = 0
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(user_folders))) as pool:
-                future_map = {pool.submit(_fetch_user_folder, pair): pair for pair in user_folders}
+                future_map = {pool.submit(_fetch_user_folder, spec): spec for spec in user_folders}
                 for fut in concurrent.futures.as_completed(future_map):
                     res = fut.result()
                     fetched_folders.append(res)
@@ -3895,19 +4043,26 @@ class AppState:
             }
             if stale_users:
                 refreshed = _scan_subfolders(set(expected_by_lower))
-                refreshed_map = {uname.lower(): (uname, fid) for uname, fid in refreshed}
-                repaired: list[tuple[str, str, list[dict]]] = []
+                refreshed_by_user: dict[str, list[tuple[str, str, str, bool]]] = {}
+                for spec in refreshed:
+                    refreshed_by_user.setdefault(spec[0].lower(), []).append(spec)
+                repaired: list[tuple[str, str, list[tuple[dict, str, str]]]] = []
                 for uname, old_fid, items in fetched_folders:
-                    new_pair = refreshed_map.get(uname.lower())
-                    if uname.lower() in stale_users and new_pair and new_pair[1] != old_fid:
-                        repaired.append(_fetch_user_folder(new_pair))
+                    ukey = uname.lower()
+                    new_specs = refreshed_by_user.get(ukey) or []
+                    if ukey in stale_users and new_specs:
+                        for spec in new_specs:
+                            if spec[1] != old_fid or spec[3]:
+                                repaired.append(_fetch_user_folder(spec))
+                            else:
+                                repaired.append((uname, old_fid, items))
                     else:
                         repaired.append((uname, old_fid, items))
                 fetched_folders = repaired
 
-        for uname, fid, folder_files in fetched_folders:
-            for item in folder_files:
-                _append_drive_item(item, uname, fid, is_root_flat=False)
+        for uname, _, folder_items in fetched_folders:
+            for item, parent_fid, rel_dir in folder_items:
+                _append_drive_item(item, uname, parent_fid, is_root_flat=False, rel_dir=rel_dir)
 
         # Direct files in root folder (flat layout)
         if wanted_root_names is None or wanted_root_names:
@@ -3920,19 +4075,26 @@ class AppState:
                 parsed_name = xdl.parse_media_name(name)
                 if parsed_name:
                     item_user = parsed_name["user"]
-                elif user and name.lower().startswith(f"{user.lower()}_"):
-                    item_user = user
-                if user and item_user.lower() != user.lower():
+                elif clean_user and name.lower().startswith(f"{clean_user.lower()}_"):
+                    item_user = clean_user
+                if clean_user and item_user.lower() != clean_user.lower():
                     continue
                 _append_drive_item(item, item_user, root_id, is_root_flat=True)
 
         if found_user_folders:
             with self.lock:
-                if user:
-                    if user.lower() in found_user_folders:
-                        self.cloud_user_folders[user.lower()] = found_user_folders[user.lower()]
+                if clean_user:
+                    ukey = clean_user.lower()
+                    if ukey in found_user_folders:
+                        self.cloud_user_folders[ukey] = found_user_folders[ukey]
+                        if ukey in found_at_users:
+                            self._cloud_at_user_folders.add(ukey)
+                        elif ukey in found_plain_users:
+                            self._cloud_at_user_folders.discard(ukey)
                 else:
                     self.cloud_user_folders.update(found_user_folders)
+                    self._cloud_at_user_folders.update(found_at_users)
+                    self._cloud_at_user_folders.difference_update(found_plain_users - found_at_users)
 
         self._fetch_drive_quota(remote_name, rclone_bin)
         updated = xdl.mark_media_cloud_synced(entries) if entries else 0
@@ -4004,19 +4166,22 @@ class AppState:
                     rel_path = str(entry.get("Path") or name).strip()
                     file_id = str(entry.get("ID") or "").strip()
                     if entry.get("IsDir"):
-                        if not user and "/" not in rel_path and name and file_id and USER_RE.fullmatch(name):
-                            found_user_folders[name.lower()] = (
-                                f"https://drive.google.com/drive/folders/{file_id}"
-                            )
+                        if not user and "/" not in rel_path and name and file_id:
+                            cname, _ = _parse_drive_user_folder_name(name)
+                            if cname:
+                                found_user_folders[cname.lower()] = (
+                                    f"https://drive.google.com/drive/folders/{file_id}"
+                                )
                         continue
                     if not name:
                         continue
                     cloud_url = f"https://drive.google.com/file/d/{file_id}/view" if file_id else ""
-                    item_user = user or ""
+                    item_user = user.lstrip("@") if user else ""
                     if not item_user and "/" in rel_path:
                         candidate = rel_path.split("/", 1)[0]
-                        if USER_RE.fullmatch(candidate):
-                            item_user = candidate
+                        cname, _ = _parse_drive_user_folder_name(candidate)
+                        if cname:
+                            item_user = cname
                     if not item_user:
                         parsed_name = xdl.parse_media_name(name)
                         if parsed_name:

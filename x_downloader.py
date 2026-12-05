@@ -1590,8 +1590,76 @@ def install_gallery_dl() -> bool:
         return False
 
 
+_PROXY_CRED_RE = re.compile(r"(?i)([a-z0-9+.-]+://)([^:/\s@]+(?::[^@/\s]*)?)@")
+
+
+def _mask_proxy_credentials(proxy_url: str) -> str:
+    """Mask embedded credentials in proxy URLs before printing or logging."""
+    return _PROXY_CRED_RE.sub(r"\1***:***@", str(proxy_url or ""))
+
+
+def _materialize_env_cookies_file() -> str | None:
+    """Resolve or synthesize a Netscape cookies file from X_COOKIE_* / X_COOKIES_FILE env vars."""
+    auth_token = os.environ.get("X_COOKIE_AUTH_TOKEN", "").strip()
+    ct0 = os.environ.get("X_COOKIE_CT0", "").strip()
+    cookies_b64 = os.environ.get("X_COOKIES_TXT_B64", "").strip()
+    env_cookies_file = os.environ.get("X_COOKIES_FILE", "").strip()
+
+    if auth_token or ct0 or cookies_b64 or env_cookies_file:
+        try:
+            from xdl.config import load_config, materialize_cookies_file  # type: ignore
+
+            env_map = dict(os.environ)
+            env_map.setdefault("XDL_HOME", str(XDL_HOME))
+            cfg = load_config(environ=env_map)
+            materialized = materialize_cookies_file(cfg)
+            if materialized is not None and Path(materialized).is_file():
+                return str(Path(materialized).resolve())
+        except Exception:
+            pass
+
+    if auth_token and ct0:
+        clean_auth = auth_token.replace("\r", "").replace("\n", "").replace("\t", "")
+        clean_ct0 = ct0.replace("\r", "").replace("\n", "").replace("\t", "")
+        if clean_auth and clean_ct0:
+            XDL_HOME.mkdir(parents=True, exist_ok=True)
+            runtime_path = XDL_HOME / "runtime_cookies.txt"
+            expiry = int(time.time()) + 365 * 24 * 3600
+            lines = [
+                "# Netscape HTTP Cookie File",
+                "# Synthesized from X_COOKIE_AUTH_TOKEN and X_COOKIE_CT0",
+                f".x.com\tTRUE\t/\tTRUE\t{expiry}\tauth_token\t{clean_auth}",
+                f".x.com\tTRUE\t/\tTRUE\t{expiry}\tct0\t{clean_ct0}",
+                f".twitter.com\tTRUE\t/\tTRUE\t{expiry}\tauth_token\t{clean_auth}",
+                f".twitter.com\tTRUE\t/\tTRUE\t{expiry}\tct0\t{clean_ct0}",
+            ]
+            tmp_path = runtime_path.with_suffix(".tmp")
+            tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, runtime_path)
+            try:
+                os.chmod(runtime_path, 0o600)
+            except OSError:
+                pass
+            return str(runtime_path)
+
+    if env_cookies_file:
+        candidate = Path(env_cookies_file).expanduser()
+        if candidate.is_file():
+            return str(candidate.resolve())
+
+    return None
+
+
 def find_cookies_file() -> str | None:
-    """在常见位置查找 cookies.txt 文件。"""
+    """在常见位置或环境变量中查找 cookies.txt 文件。"""
+    from_env = _materialize_env_cookies_file()
+    if from_env:
+        return from_env
+
     search_paths = [
         XDL_HOME / "cookies.txt",
         Path.cwd() / "cookies.txt",
@@ -1933,7 +2001,7 @@ def download_media(url: str, output_dir: str, cookies_config: str | None, args) 
     print(f"👤 博主: @{username}")
     print(f"📁 输出目录: {media_path}")
     if args.proxy:
-        print(f"🌐 代理: {args.proxy}")
+        print(f"🌐 代理: {_mask_proxy_credentials(args.proxy)}")
     media_type = normalize_media_type(getattr(args, "media_type", "all"))
     max_duration = max(0, int(getattr(args, "max_duration", 0) or 0))
     if media_type == "videos":
@@ -1954,9 +2022,18 @@ def download_media(url: str, output_dir: str, cookies_config: str | None, args) 
 
     # 写入临时配置
     config = build_config(username, output_dir, cookies_config, args)
+    proxy_has_creds = bool(args.proxy and "@" in str(args.proxy))
+    if proxy_has_creds:
+        config.setdefault("extractor", {})["proxy"] = args.proxy
+        config.setdefault("downloader", {})["proxy"] = args.proxy
     config_path = Path(tempfile.gettempdir()) / f"gdl_{username}.json"
     with open(config_path, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
+    if proxy_has_creds:
+        try:
+            os.chmod(config_path, 0o600)
+        except OSError:
+            pass
 
     # 目标 URL
     target_url = f"https://x.com/{username}"
@@ -1977,7 +2054,7 @@ def download_media(url: str, output_dir: str, cookies_config: str | None, args) 
             "--write-log", str(log_path),
             "-d", media_dir,
         ]
-        if args.proxy:
+        if args.proxy and not proxy_has_creds:
             cmd.extend(["--proxy", args.proxy])
         if args.limit:
             cmd.extend(["--range", f"1-{args.limit}"])
