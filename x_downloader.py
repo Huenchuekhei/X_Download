@@ -99,6 +99,35 @@ def clean_line(line: str) -> str:
     return ANSI_RE.sub("", line).replace("\r", "").strip()
 
 
+_FALLBACK_REDACT_PATTERNS = (
+    (re.compile(r"(?i)\b(auth_token|ct0)\s*=\s*([^\s;&'\"]+)"), r"\1=[REDACTED]"),
+    (re.compile(r"\bcb_[A-Za-z0-9_-]{8,}\b"), "cb_[REDACTED]"),
+    (re.compile(r"(?i)\b((?:https?|socks5h?|socks5)://)([^:/\s@]+):([^@/\s]+)@"), r"\1***:***@"),
+    (re.compile(r"(?i)\b((?:set-cookie|cookie)\s*:\s*)([^\r\n]+)"), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"(?i)\b((?:proxy-authorization|authorization)\s*:\s*)(?:(?:bearer|basic|token)\s+)?([^\s,;\"'\r\n]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def _redact_text(text: str) -> str:
+    """Scrub secrets via xdl.redact when available, with regex fallback."""
+    raw = str(text)
+    try:
+        from xdl.redact import redact_text  # type: ignore
+
+        return redact_text(raw)
+    except Exception:
+        pass
+    scrubbed = raw
+    for pat, repl in _FALLBACK_REDACT_PATTERNS:
+        scrubbed = pat.sub(repl, scrubbed)
+    return scrubbed
+
+
 def parse_duration_seconds(raw: str | int | float | None) -> int:
     """Parse duration like '60', '1m', '1m30s', '01:30' into integer seconds."""
     if raw is None:
@@ -1562,7 +1591,7 @@ def read_log_tail(path: Path, limit: int = 800) -> str:
         picked = [line.strip() for line in lines if line.strip()][-5:]
     text = " | ".join(picked[-6:])
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-    return text[-limit:]
+    return _redact_text(text)[-limit:]
 
 
 def default_proxy_available() -> bool:
@@ -1590,8 +1619,76 @@ def install_gallery_dl() -> bool:
         return False
 
 
+_PROXY_CRED_RE = re.compile(r"(?i)([a-z0-9+.-]+://)([^:/\s@]+(?::[^@/\s]*)?)@")
+
+
+def _mask_proxy_credentials(proxy_url: str) -> str:
+    """Mask embedded credentials in proxy URLs before printing or logging."""
+    return _PROXY_CRED_RE.sub(r"\1***:***@", str(proxy_url or ""))
+
+
+def _materialize_env_cookies_file() -> str | None:
+    """Resolve or synthesize a Netscape cookies file from X_COOKIE_* / X_COOKIES_FILE env vars."""
+    auth_token = os.environ.get("X_COOKIE_AUTH_TOKEN", "").strip()
+    ct0 = os.environ.get("X_COOKIE_CT0", "").strip()
+    cookies_b64 = os.environ.get("X_COOKIES_TXT_B64", "").strip()
+    env_cookies_file = os.environ.get("X_COOKIES_FILE", "").strip()
+
+    if auth_token or ct0 or cookies_b64 or env_cookies_file:
+        try:
+            from xdl.config import load_config, materialize_cookies_file  # type: ignore
+
+            env_map = dict(os.environ)
+            env_map.setdefault("XDL_HOME", str(XDL_HOME))
+            cfg = load_config(environ=env_map)
+            materialized = materialize_cookies_file(cfg)
+            if materialized is not None and Path(materialized).is_file():
+                return str(Path(materialized).resolve())
+        except Exception:
+            pass
+
+    if auth_token and ct0:
+        clean_auth = auth_token.replace("\r", "").replace("\n", "").replace("\t", "")
+        clean_ct0 = ct0.replace("\r", "").replace("\n", "").replace("\t", "")
+        if clean_auth and clean_ct0:
+            XDL_HOME.mkdir(parents=True, exist_ok=True)
+            runtime_path = XDL_HOME / "runtime_cookies.txt"
+            expiry = int(time.time()) + 365 * 24 * 3600
+            lines = [
+                "# Netscape HTTP Cookie File",
+                "# Synthesized from X_COOKIE_AUTH_TOKEN and X_COOKIE_CT0",
+                f".x.com\tTRUE\t/\tTRUE\t{expiry}\tauth_token\t{clean_auth}",
+                f".x.com\tTRUE\t/\tTRUE\t{expiry}\tct0\t{clean_ct0}",
+                f".twitter.com\tTRUE\t/\tTRUE\t{expiry}\tauth_token\t{clean_auth}",
+                f".twitter.com\tTRUE\t/\tTRUE\t{expiry}\tct0\t{clean_ct0}",
+            ]
+            tmp_path = runtime_path.with_suffix(".tmp")
+            tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, runtime_path)
+            try:
+                os.chmod(runtime_path, 0o600)
+            except OSError:
+                pass
+            return str(runtime_path)
+
+    if env_cookies_file:
+        candidate = Path(env_cookies_file).expanduser()
+        if candidate.is_file():
+            return str(candidate.resolve())
+
+    return None
+
+
 def find_cookies_file() -> str | None:
-    """在常见位置查找 cookies.txt 文件。"""
+    """在常见位置或环境变量中查找 cookies.txt 文件。"""
+    from_env = _materialize_env_cookies_file()
+    if from_env:
+        return from_env
+
     search_paths = [
         XDL_HOME / "cookies.txt",
         Path.cwd() / "cookies.txt",
@@ -1767,6 +1864,7 @@ def queue_key(username: str, output_dir: str) -> str:
 def record_failure(username: str, output_dir: str, args, error: str) -> None:
     media_type = normalize_media_type(getattr(args, "media_type", "all"))
     max_duration = max(0, int(getattr(args, "max_duration", 0) or 0))
+    scrubbed_error = _redact_text(error)[:800]
     with queue_lock():
         data = load_retry_queue()
         key = queue_key(username, output_dir)
@@ -1774,7 +1872,7 @@ def record_failure(username: str, output_dir: str, args, error: str) -> None:
         for item in data["items"]:
             if item.get("key") == key:
                 item["attempts"] = int(item.get("attempts", 1)) + 1
-                item["last_error"] = error[:800]
+                item["last_error"] = scrubbed_error
                 item["last_attempt"] = now
                 item["limit"] = args.limit or 0
                 item["media_only"] = bool(args.media_only)
@@ -1796,7 +1894,7 @@ def record_failure(username: str, output_dir: str, args, error: str) -> None:
                 "attempts": 1,
                 "added_at": now,
                 "last_attempt": now,
-                "last_error": error[:800],
+                "last_error": scrubbed_error,
             })
         save_retry_queue(data)
 
@@ -1933,7 +2031,7 @@ def download_media(url: str, output_dir: str, cookies_config: str | None, args) 
     print(f"👤 博主: @{username}")
     print(f"📁 输出目录: {media_path}")
     if args.proxy:
-        print(f"🌐 代理: {args.proxy}")
+        print(f"🌐 代理: {_mask_proxy_credentials(args.proxy)}")
     media_type = normalize_media_type(getattr(args, "media_type", "all"))
     max_duration = max(0, int(getattr(args, "max_duration", 0) or 0))
     if media_type == "videos":
@@ -1954,9 +2052,18 @@ def download_media(url: str, output_dir: str, cookies_config: str | None, args) 
 
     # 写入临时配置
     config = build_config(username, output_dir, cookies_config, args)
+    proxy_has_creds = bool(args.proxy and "@" in str(args.proxy))
+    if proxy_has_creds:
+        config.setdefault("extractor", {})["proxy"] = args.proxy
+        config.setdefault("downloader", {})["proxy"] = args.proxy
     config_path = Path(tempfile.gettempdir()) / f"gdl_{username}.json"
     with open(config_path, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
+    if proxy_has_creds:
+        try:
+            os.chmod(config_path, 0o600)
+        except OSError:
+            pass
 
     # 目标 URL
     target_url = f"https://x.com/{username}"
@@ -1977,7 +2084,7 @@ def download_media(url: str, output_dir: str, cookies_config: str | None, args) 
             "--write-log", str(log_path),
             "-d", media_dir,
         ]
-        if args.proxy:
+        if args.proxy and not proxy_has_creds:
             cmd.extend(["--proxy", args.proxy])
         if args.limit:
             cmd.extend(["--range", f"1-{args.limit}"])
@@ -1999,8 +2106,9 @@ def download_media(url: str, output_dir: str, cookies_config: str | None, args) 
         )
         if process.stdout:
             for line in process.stdout:
-                print(line, end="")
-                stripped = clean_line(line)
+                scrubbed_line = _redact_text(line)
+                print(scrubbed_line, end="")
+                stripped = clean_line(scrubbed_line)
                 if stripped:
                     lines.append(stripped)
                     if len(lines) > 4000:
