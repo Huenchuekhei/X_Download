@@ -226,15 +226,16 @@ class Scheduler:
         if temp_dir is None:
             return
         temp_dir.mkdir(parents=True, exist_ok=True)
+        prefixes = ("xdl_stage_", "stage_")
         try:
             from xdl.downloader import sweep_orphan_temp_dirs
 
             sweep_orphan_temp_dirs(temp_dir)
-            return
         except ImportError:
-            pass
+            prefixes = ("task_", "xdl_stage_", "stage_")
+
         for entry in temp_dir.iterdir():
-            if entry.is_dir() and (entry.name.startswith("xdl_stage_") or entry.name.startswith("stage_")):
+            if entry.is_dir() and entry.name.startswith(prefixes):
                 shutil.rmtree(entry, ignore_errors=True)
 
     def _ensure_backfill_heavy(self, task_id: int) -> None:
