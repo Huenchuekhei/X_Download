@@ -319,6 +319,10 @@ class BoxLifecycleTests(unittest.TestCase):
         assert t1 is not None
         self.store.claim_heavy_batch_for_box(max_count=5)
 
+        orphan_task_stage = self.cfg.temp_dir / "task_orphan_999"
+        orphan_task_stage.mkdir(parents=True, exist_ok=True)
+        (orphan_task_stage / "partial.part").write_text("junk", encoding="utf-8")
+
         orphan_stage = self.cfg.temp_dir / "xdl_stage_orphan_999"
         orphan_stage.mkdir(parents=True, exist_ok=True)
         (orphan_stage / "partial.part").write_text("junk", encoding="utf-8")
@@ -343,6 +347,7 @@ class BoxLifecycleTests(unittest.TestCase):
         self.assertEqual(rec["recovered"]["requeued_heavy"], 1)
         self.assertEqual(self.driver.calls, ["sleep"])
         self.assertEqual(self.store.get_state("box_status"), "sleeping")
+        self.assertFalse(orphan_task_stage.exists())
         self.assertFalse(orphan_stage.exists())
 
     def test_keepalive_14_day_guard_skip_trigger_and_failure(self) -> None:
