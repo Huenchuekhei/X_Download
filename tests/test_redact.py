@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import base64
+import gc
+import json
 import logging
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import x_downloader as legacy_xdl
+import xdl_gui
 
 from xdl.config import AppConfig, load_config, load_dotenv_file, materialize_cookies_file
 from xdl.logging_setup import setup_logging
@@ -266,6 +273,152 @@ class ConfigAndLoggingTests(unittest.TestCase):
             self.assertNotIn("logger_secret_abcdef", log_text)
             self.assertNotIn("u:pw@", log_text)
             self.assertIn("http://***:***@1.2.3.4:10808", log_text)
+
+
+class LegacyDownloaderAndGuiRedactionTests(unittest.TestCase):
+    def test_x_downloader_read_log_tail_and_record_failure_redact_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            log_file = base / "gdl.log"
+            log_file.write_text(
+                "\n".join(
+                    [
+                        "[info] starting",
+                        "[error] proxy http://alice:superpass99@183.87.153.212:10808 failed "
+                        "auth_token=secret_auth_val ct0=secret_ct0_val cb_BoxSecret1234",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            tail = legacy_xdl.read_log_tail(log_file)
+            self.assertNotIn("superpass99", tail)
+            self.assertNotIn("secret_auth_val", tail)
+            self.assertNotIn("secret_ct0_val", tail)
+            self.assertNotIn("cb_BoxSecret1234", tail)
+            self.assertIn("http://***:***@183.87.153.212:10808", tail)
+
+            saved_home = legacy_xdl.XDL_HOME
+            saved_queue = legacy_xdl.QUEUE_FILE
+            try:
+                legacy_xdl.XDL_HOME = base / "xdl_home"
+                legacy_xdl.QUEUE_FILE = legacy_xdl.XDL_HOME / "retry_queue.json"
+                args = SimpleNamespace(media_type="all", max_duration=0, limit=0, media_only=False)
+                raw_err = (
+                    "Proxy failed socks5h://bob:pwSecret77@1.2.3.4:10808 "
+                    "Cookie: auth_token=tok_xyz123; ct0=csrf_abc123"
+                )
+                legacy_xdl.record_failure("alice", str(base / "out"), args, raw_err)
+                queue_data = json.loads(legacy_xdl.QUEUE_FILE.read_text(encoding="utf-8"))
+                last_err = queue_data["items"][0]["last_error"]
+                self.assertNotIn("pwSecret77", last_err)
+                self.assertNotIn("tok_xyz123", last_err)
+                self.assertNotIn("csrf_abc123", last_err)
+                self.assertIn("socks5h://***:***@1.2.3.4:10808", last_err)
+            finally:
+                legacy_xdl.XDL_HOME = saved_home
+                legacy_xdl.QUEUE_FILE = saved_queue
+
+    def test_xdl_gui_run_gallery_puts_credentialed_proxy_in_config_and_scrubs_failures(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            xdl_home = base / "xdl_home"
+            xdl_home.mkdir(parents=True, exist_ok=True)
+            cookies_file = base / "cookies.txt"
+            cookies_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            out_dir = base / "downloads"
+
+            saved = (
+                legacy_xdl.XDL_HOME,
+                legacy_xdl.ARCHIVE_FILE,
+                legacy_xdl.LEDGER_FILE,
+                xdl_gui.STATE_FILE,
+                xdl_gui.AUTH_FILE,
+                xdl_gui.AUTH_DB_FILE,
+            )
+            legacy_xdl.XDL_HOME = xdl_home
+            legacy_xdl.ARCHIVE_FILE = xdl_home / "archive.sqlite3"
+            legacy_xdl.LEDGER_FILE = xdl_home / "downloads.sqlite3"
+            xdl_gui.STATE_FILE = xdl_home / "gui_state.json"
+            xdl_gui.AUTH_FILE = xdl_home / "auth.json"
+            xdl_gui.AUTH_DB_FILE = xdl_home / "auth.sqlite3"
+            legacy_xdl.ensure_download_store()
+
+            captured: dict[str, object] = {}
+
+            class FakeProc:
+                def __init__(self, cmd: list[str], **_: object) -> None:
+                    captured["cmd"] = list(cmd)
+                    cfg_idx = cmd.index("--config") + 1
+                    captured["config"] = json.loads(Path(cmd[cfg_idx]).read_text(encoding="utf-8"))
+                    self.stdout = iter(
+                        [
+                            "[error] http://proxyu:SecretPass99@183.87.153.212:10808 auth_token=tok999\n",
+                            "Failed to download alice_2026-01-01_123456789012345_1.jpg\n",
+                        ]
+                    )
+
+                def wait(self) -> int:
+                    return 1
+
+                def terminate(self) -> None:
+                    pass
+
+            try:
+                app = xdl_gui.AppState(
+                    state_file=xdl_gui.STATE_FILE,
+                    cloud_mode=False,
+                    require_auth=False,
+                    start_background=False,
+                )
+                settings = {
+                    "output": str(out_dir),
+                    "cookiesSource": "file",
+                    "cookies": str(cookies_file),
+                    "proxyMode": "manual",
+                    "proxyAddr": "http://proxyu:SecretPass99@183.87.153.212:10808",
+                    "mediaType": "all",
+                    "incremental": False,
+                }
+                with (
+                    mock.patch.object(xdl_gui.subprocess, "Popen", side_effect=FakeProc),
+                    mock.patch.object(legacy_xdl, "backfill_directory", return_value={"files": 0, "archiveAdded": 0}),
+                ):
+                    ok, failures, _ = app._run_gallery(
+                        item_id=1,
+                        user="alice",
+                        target="https://x.com/alice",
+                        settings=settings,
+                        is_tweet=False,
+                    )
+
+                self.assertFalse(ok)
+                cmd = captured["cmd"]
+                assert isinstance(cmd, list)
+                self.assertNotIn("--proxy", cmd)
+                self.assertFalse(any("SecretPass99" in part for part in cmd))
+                cfg = captured["config"]
+                assert isinstance(cfg, dict)
+                self.assertEqual(
+                    cfg["extractor"]["proxy"],
+                    "http://proxyu:SecretPass99@183.87.153.212:10808",
+                )
+                self.assertEqual(
+                    cfg["downloader"]["proxy"],
+                    "http://proxyu:SecretPass99@183.87.153.212:10808",
+                )
+                self.assertEqual(len(failures), 1)
+                self.assertNotIn("SecretPass99", failures[0]["note"])
+                self.assertNotIn("tok999", failures[0]["note"])
+            finally:
+                gc.collect()
+                (
+                    legacy_xdl.XDL_HOME,
+                    legacy_xdl.ARCHIVE_FILE,
+                    legacy_xdl.LEDGER_FILE,
+                    xdl_gui.STATE_FILE,
+                    xdl_gui.AUTH_FILE,
+                    xdl_gui.AUTH_DB_FILE,
+                ) = saved
 
 
 if __name__ == "__main__":

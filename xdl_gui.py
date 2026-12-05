@@ -636,7 +636,7 @@ def parse_failures(
             "user": username,
             "name": name,
             "reason": reason,
-            "note": note or REASON_LABELS.get(reason, reason),
+            "note": _redact_log_text(note or REASON_LABELS.get(reason, reason)),
             "tweetId": tweet_id,
             "size": size,
         })
@@ -647,11 +647,30 @@ def parse_failures(
             "user": username,
             "name": f"@{username} 账号级失败",
             "reason": reason,
-            "note": note or REASON_LABELS.get(reason, reason),
+            "note": _redact_log_text(note or REASON_LABELS.get(reason, reason)),
             "tweetId": None,
             "size": "—",
         })
     return failures
+
+
+def _prepare_gallery_config(config_path: Path, config: dict, proxy: str | None) -> bool:
+    """Place credentialed proxy inside config JSON and write config_path with 0600 permissions."""
+    proxy_has_creds = bool(proxy and "@" in str(proxy))
+    if proxy_has_creds:
+        config.setdefault("extractor", {})["proxy"] = proxy
+        config.setdefault("downloader", {})["proxy"] = proxy
+    payload = json.dumps(config, indent=2, ensure_ascii=False)
+    fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+    finally:
+        try:
+            os.chmod(config_path, 0o600)
+        except OSError:
+            pass
+    return proxy_has_creds
 
 
 def _run_tk_dialog(script: str) -> str | None:
@@ -2581,7 +2600,7 @@ class AppState:
                 "user": user,
                 "name": f"@{user} 账号级失败",
                 "reason": "forbidden",
-                "note": f"无法创建输出目录: {exc}",
+                "note": _redact_log_text(f"无法创建输出目录: {exc}"),
                 "tweetId": None,
                 "size": "—",
             }], empty_stats
@@ -2610,17 +2629,14 @@ class AppState:
         css = user.replace("/", "_")
         config_path = Path(tempfile.gettempdir()) / f"xdl_gui_{css}_{os.getpid()}_{time.time_ns()}.json"
         log_path = config_path.with_suffix(".log")
-        config_path.write_text(
-            json.dumps(config, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        proxy_has_creds = _prepare_gallery_config(config_path, config, proxy)
         cmd = [
             sys.executable, "-m", "gallery_dl",
             "--config", str(config_path),
             "--write-log", str(log_path),
             "-d", str(media_dir),
         ]
-        if proxy:
+        if proxy and not proxy_has_creds:
             cmd.extend(["--proxy", proxy])
         if settings.get("limit") and not is_tweet:
             cmd.extend(["--range", f"1-{settings['limit']}"])
@@ -2646,7 +2662,7 @@ class AppState:
                 self.processes[item_id] = process
             if process.stdout:
                 for line in process.stdout:
-                    stripped = clean_line(line)
+                    stripped = _redact_log_text(clean_line(line))
                     if stripped:
                         lines.append(stripped)
                         if len(lines) > 4000:
@@ -2778,16 +2794,13 @@ class AppState:
         entries: list = []
         probe_err: str | None = None
         try:
-            config_path.write_text(
-                json.dumps(config, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            proxy_has_creds = _prepare_gallery_config(config_path, config, proxy)
             cmd = [
                 sys.executable, "-m", "gallery_dl",
                 "--config", str(config_path),
                 "--dump-json",
             ]
-            if proxy:
+            if proxy and not proxy_has_creds:
                 cmd.extend(["--proxy", proxy])
             cmd.append(target_url)
             env = dict(os.environ)
@@ -2819,10 +2832,10 @@ class AppState:
                         except json.JSONDecodeError:
                             continue
             if proc.returncode != 0 and not entries:
-                err_tail = clean_line((proc.stderr or "")[-260:])
+                err_tail = _redact_log_text(clean_line((proc.stderr or "")[-260:]))
                 probe_err = err_tail or f"gallery-dl 探测退出码 {proc.returncode}"
         except Exception as exc:
-            probe_err = str(exc)
+            probe_err = _redact_log_text(str(exc))
         finally:
             try:
                 config_path.unlink(missing_ok=True)

@@ -99,6 +99,35 @@ def clean_line(line: str) -> str:
     return ANSI_RE.sub("", line).replace("\r", "").strip()
 
 
+_FALLBACK_REDACT_PATTERNS = (
+    (re.compile(r"(?i)\b(auth_token|ct0)\s*=\s*([^\s;&'\"]+)"), r"\1=[REDACTED]"),
+    (re.compile(r"\bcb_[A-Za-z0-9_-]{8,}\b"), "cb_[REDACTED]"),
+    (re.compile(r"(?i)\b((?:https?|socks5h?|socks5)://)([^:/\s@]+):([^@/\s]+)@"), r"\1***:***@"),
+    (re.compile(r"(?i)\b((?:set-cookie|cookie)\s*:\s*)([^\r\n]+)"), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"(?i)\b((?:proxy-authorization|authorization)\s*:\s*)(?:(?:bearer|basic|token)\s+)?([^\s,;\"'\r\n]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def _redact_text(text: str) -> str:
+    """Scrub secrets via xdl.redact when available, with regex fallback."""
+    raw = str(text)
+    try:
+        from xdl.redact import redact_text  # type: ignore
+
+        return redact_text(raw)
+    except Exception:
+        pass
+    scrubbed = raw
+    for pat, repl in _FALLBACK_REDACT_PATTERNS:
+        scrubbed = pat.sub(repl, scrubbed)
+    return scrubbed
+
+
 def parse_duration_seconds(raw: str | int | float | None) -> int:
     """Parse duration like '60', '1m', '1m30s', '01:30' into integer seconds."""
     if raw is None:
@@ -1562,7 +1591,7 @@ def read_log_tail(path: Path, limit: int = 800) -> str:
         picked = [line.strip() for line in lines if line.strip()][-5:]
     text = " | ".join(picked[-6:])
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-    return text[-limit:]
+    return _redact_text(text)[-limit:]
 
 
 def default_proxy_available() -> bool:
@@ -1835,6 +1864,7 @@ def queue_key(username: str, output_dir: str) -> str:
 def record_failure(username: str, output_dir: str, args, error: str) -> None:
     media_type = normalize_media_type(getattr(args, "media_type", "all"))
     max_duration = max(0, int(getattr(args, "max_duration", 0) or 0))
+    scrubbed_error = _redact_text(error)[:800]
     with queue_lock():
         data = load_retry_queue()
         key = queue_key(username, output_dir)
@@ -1842,7 +1872,7 @@ def record_failure(username: str, output_dir: str, args, error: str) -> None:
         for item in data["items"]:
             if item.get("key") == key:
                 item["attempts"] = int(item.get("attempts", 1)) + 1
-                item["last_error"] = error[:800]
+                item["last_error"] = scrubbed_error
                 item["last_attempt"] = now
                 item["limit"] = args.limit or 0
                 item["media_only"] = bool(args.media_only)
@@ -1864,7 +1894,7 @@ def record_failure(username: str, output_dir: str, args, error: str) -> None:
                 "attempts": 1,
                 "added_at": now,
                 "last_attempt": now,
-                "last_error": error[:800],
+                "last_error": scrubbed_error,
             })
         save_retry_queue(data)
 
@@ -2076,8 +2106,9 @@ def download_media(url: str, output_dir: str, cookies_config: str | None, args) 
         )
         if process.stdout:
             for line in process.stdout:
-                print(line, end="")
-                stripped = clean_line(line)
+                scrubbed_line = _redact_text(line)
+                print(scrubbed_line, end="")
+                stripped = clean_line(scrubbed_line)
                 if stripped:
                     lines.append(stripped)
                     if len(lines) > 4000:
