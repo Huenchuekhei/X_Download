@@ -259,6 +259,261 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(ctx.exception.error_type, ErrorType.PROXY_ERROR)
         self.assertNotIn("secret_proxy_pw_99", str(ctx.exception))
 
+    def test_probe_follows_queue_stubs_from_root_url_and_deduplicates(self) -> None:
+        captured_cmds: list[list[str]] = []
+        captured_configs: list[dict] = []
+
+        root_payload = [
+            [6, "https://x.com/alice/tweets", {"category": "twitter", "subcategory": "user"}],
+            [6, "https://x.com/alice/with_replies", {"category": "twitter", "subcategory": "user"}],
+            [6, "https://x.com/alice/", {}],
+            [6, "https://evil.example.com/x", {}],
+        ]
+        tweets_payload = [
+            [2, {"tweet_id": 2002, "url": "https://bio.example.com"}],
+            [
+                3,
+                "https://pbs.twimg.com/media/2002.jpg",
+                {
+                    "tweet_id": 2002,
+                    "date": "2026-12-02 01:00:00",
+                    "num": 1,
+                    "type": "photo",
+                    "filesize": 1000,
+                },
+            ],
+            [3, "https://pbs.twimg.com/media/2001.jpg", {"tweet_id": 2001, "date": "2026-12-01"}],
+            [3, "https://pbs.twimg.com/media/2000.jpg", {"tweet_id": 2000, "date": "2026-11-30"}],
+            [3, "https://pbs.twimg.com/media/1999.jpg", {"tweet_id": 1999, "date": "2026-11-29"}],
+            [
+                3,
+                "https://pbs.twimg.com/media/1998.jpg",
+                {"tweet_id": 1998, "date": "2026-11-28", "filesize": 500},
+            ],
+        ]
+        replies_payload = [
+            [
+                3,
+                "https://pbs.twimg.com/media/2002.jpg",
+                {
+                    "tweet_id": 2002,
+                    "date": "2026-12-02 01:00:00",
+                    "num": 1,
+                    "type": "photo",
+                    "filesize": 1000,
+                },
+            ],
+            [
+                3,
+                "https://pbs.twimg.com/media/2003.jpg",
+                {
+                    "tweet_id": 2003,
+                    "date": "2026-12-02 02:00:00",
+                    "num": 1,
+                    "type": "photo",
+                    "filesize": 2000,
+                },
+            ],
+            [3, "https://pbs.twimg.com/media/2001.jpg", {"tweet_id": 2001, "date": "2026-12-01"}],
+            [3, "https://pbs.twimg.com/media/2000.jpg", {"tweet_id": 2000, "date": "2026-11-30"}],
+            [3, "https://pbs.twimg.com/media/1999.jpg", {"tweet_id": 1999, "date": "2026-11-29"}],
+        ]
+
+        def fake_runner(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            cfg_idx = cmd.index("--config") + 1
+            cfg_file = Path(cmd[cfg_idx])
+            captured_configs.append(json.loads(cfg_file.read_text(encoding="utf-8")))
+            target = cmd[-1]
+            if target == "https://x.com/alice":
+                return SimpleNamespace(returncode=0, stdout=json.dumps(root_payload), stderr="")
+            if target == "https://x.com/alice/tweets":
+                return SimpleNamespace(returncode=0, stdout=json.dumps(tweets_payload), stderr="")
+            if target == "https://x.com/alice/with_replies":
+                return SimpleNamespace(returncode=0, stdout=json.dumps(replies_payload), stderr="")
+            raise AssertionError(f"Unexpected target URL: {target}")
+
+        tweets = probe_account_incremental(
+            "@alice",
+            self.cfg,
+            completed_tweet_ids={"2001", "2000", "1999"},
+            runner=fake_runner,
+        )
+
+        self.assertEqual(
+            [cmd[-1] for cmd in captured_cmds],
+            [
+                "https://x.com/alice",
+                "https://x.com/alice/tweets",
+                "https://x.com/alice/with_replies",
+            ],
+        )
+        self.assertEqual(captured_configs[0]["extractor"]["twitter"]["include"], ["tweets"])
+        self.assertEqual(list(self.cfg.temp_dir.glob(".gdl_probe_*.json")), [])
+
+        self.assertEqual([t.tweet_id for t in tweets], ["2002", "2003"])
+        self.assertEqual(len(tweets[0].media), 1)
+        self.assertEqual(tweets[0].estimated_bytes, 1000)
+        self.assertEqual(tweets[1].estimated_bytes, 2000)
+
+    def test_probe_parses_normal_gallery_dl_directory_and_url_entries(self) -> None:
+        captured_cmds: list[list[str]] = []
+        dump_payload = [
+            [
+                2,
+                {
+                    "id": 999999,
+                    "url": "https://bio.example.com/should_not_be_media",
+                    "author": {"name": "alice"},
+                },
+            ],
+            [
+                3,
+                "https://pbs.twimg.com/media/3002_1.jpg?format=jpg&name=orig",
+                {
+                    "tweet_id": 3002,
+                    "author": {"name": "alice"},
+                    "date": "2026-12-03 08:00:00",
+                    "num": 1,
+                    "type": "photo",
+                    "width": 1600,
+                    "height": 900,
+                    "filesize": 120_000,
+                },
+            ],
+            [
+                3,
+                "https://video.twimg.com/ext_tw_video/3002/pu/vid/avc1/3840x2160/vid.mp4",
+                {
+                    "tweet_id": 3002,
+                    "author": {"name": "alice"},
+                    "date": "2026-12-03 08:00:00",
+                    "num": 2,
+                    "type": "video",
+                    "width": 3840,
+                    "height": 2160,
+                    "bitrate": 8_000_000,
+                    "duration": 5.0,
+                },
+            ],
+            [
+                3,
+                "https://pbs.twimg.com/media/3001.jpg",
+                {
+                    "tweet_id": 3001,
+                    "author": {"name": "alice"},
+                    "date": "2026-12-02 08:00:00",
+                    "num": 1,
+                    "type": "photo",
+                    "filesize": 50_000,
+                },
+            ],
+        ]
+
+        def fake_runner(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout=json.dumps(dump_payload), stderr="")
+
+        tweets = probe_account_incremental(
+            "alice",
+            self.cfg,
+            completed_tweet_ids={"3001"},
+            runner=fake_runner,
+        )
+
+        self.assertEqual(len(captured_cmds), 1)
+        self.assertEqual([t.tweet_id for t in tweets], ["3002"])
+        self.assertEqual(tweets[0].username, "alice")
+        self.assertEqual(tweets[0].tweet_url, "https://x.com/alice/status/3002")
+        self.assertEqual(tweets[0].tweet_date, "2026-12-03 08:00:00")
+        self.assertEqual(len(tweets[0].media), 2)
+        self.assertEqual(tweets[0].estimated_bytes, 120_000 + 5_000_000)
+        self.assertTrue(tweets[0].is_4k)
+        self.assertEqual(tweets[0].max_width, 3840)
+        self.assertEqual(tweets[0].max_height, 2160)
+
+    def test_probe_protected_account_classifies_error_instead_of_returning_zero(self) -> None:
+        # Case A: Queue -> DataJob exit-0 AuthorizationError payload
+        def runner_protected_datajob(cmd, **kwargs):
+            if cmd[-1] == "https://x.com/shishi77466":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps([[6, "https://x.com/shishi77466/tweets", {"category": "twitter"}]]),
+                    stderr="",
+                )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    [[-1, {"error": "AuthorizationError", "message": "shishi77466's Tweets are protected"}]]
+                ),
+                stderr="",
+            )
+
+        with self.assertRaises(DownloadError) as ctx_a:
+            probe_account_incremental(
+                "shishi77466",
+                self.cfg,
+                completed_tweet_ids=set(),
+                runner=runner_protected_datajob,
+            )
+        self.assertEqual(ctx_a.exception.error_type, ErrorType.PROTECTED_ACCOUNT_BLOCKED)
+
+        # Case B: DataJob exit-0 AbortExtraction timeline retrieval blocked
+        def runner_timeline_blocked(cmd, **kwargs):
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    [[-1, {"error": "AbortExtraction", "message": "Unable to retrieve Tweets from this timeline"}]]
+                ),
+                stderr="",
+            )
+
+        with self.assertRaises(DownloadError) as ctx_b:
+            probe_account_incremental(
+                "shishi77466",
+                self.cfg,
+                completed_tweet_ids=set(),
+                runner=runner_timeline_blocked,
+            )
+        self.assertEqual(ctx_b.exception.error_type, ErrorType.PROTECTED_ACCOUNT_BLOCKED)
+
+        # Case C: Non-zero exit with stderr AuthorizationError
+        def runner_nonzero_stderr(cmd, **kwargs):
+            return SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="[twitter][error] AuthorizationError: shishi77466's Tweets are protected",
+            )
+
+        with self.assertRaises(DownloadError) as ctx_c:
+            probe_account_incremental(
+                "shishi77466",
+                self.cfg,
+                completed_tweet_ids=set(),
+                runner=runner_nonzero_stderr,
+            )
+        self.assertEqual(ctx_c.exception.error_type, ErrorType.PROTECTED_ACCOUNT_BLOCKED)
+
+        # Case D: DataJob exit-0 rate limit 429 with Retry-After
+        def runner_rate_limit_datajob(cmd, **kwargs):
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    [[-1, {"error": "AbortExtraction", "message": "429 Too Many Requests; Retry-After: 180"}]]
+                ),
+                stderr="",
+            )
+
+        with self.assertRaises(DownloadError) as ctx_d:
+            probe_account_incremental(
+                "shishi77466",
+                self.cfg,
+                completed_tweet_ids=set(),
+                runner=runner_rate_limit_datajob,
+            )
+        self.assertEqual(ctx_d.exception.error_type, ErrorType.RATE_LIMIT_429)
+        self.assertEqual(ctx_d.exception.retry_after_sec, 180)
+
 
 class ClassifierTests(unittest.TestCase):
     def setUp(self) -> None:

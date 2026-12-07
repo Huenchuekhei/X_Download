@@ -11,12 +11,13 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from xdl.config import AppConfig, materialize_cookies_file
 from xdl.errors import DownloadError, ErrorType, classify_download_error
@@ -28,6 +29,23 @@ _TWITTER_SNOWFLAKE_EPOCH_MS = 1288834974657
 _URL_RES_RE = re.compile(r"/(\d{3,5})x(\d{3,5})(?=/|$|\?)")
 _VIDEO_EXTS = frozenset({"mp4", "mov", "webm", "m4v", "ts"})
 _IMAGE_EXTS = frozenset({"jpg", "jpeg", "png", "gif", "webp", "avif"})
+_GDL_MSG_ERROR = -1
+_GDL_MSG_DIRECTORY = 2
+_GDL_MSG_URL = 3
+_GDL_MSG_QUEUE = 6
+_ALLOWED_QUEUE_HOSTS = frozenset({"x.com", "twitter.com"})
+_MAX_QUEUE_DEPTH = 2
+_MAX_QUEUE_URLS = 8
+
+
+@dataclass
+class _DumpJsonResult:
+    """Parsed gallery-dl --dump-json entries separated by message role."""
+
+    media_items: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    queue_urls: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    parsed_any_json: bool = False
 
 
 @dataclass
@@ -245,16 +263,53 @@ def _invoke_runner(
     return rc, stdout, stderr
 
 
-def _parse_dump_json_items(stdout: str) -> list[tuple[str, dict[str, Any]]]:
+def _normalize_queue_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw
+    path = parts.path.rstrip("/") if parts.path else ""
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, parts.query, ""))
+
+
+def _is_allowed_queue_url(url: str) -> bool:
+    try:
+        parts = urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in {"http", "https"}:
+        return False
+    host = (parts.hostname or "").lower()
+    if not host:
+        return False
+    return host in _ALLOWED_QUEUE_HOSTS or any(host.endswith(f".{d}") for d in _ALLOWED_QUEUE_HOSTS)
+
+
+def _format_dump_json_error(payload: Any) -> str:
+    if isinstance(payload, dict):
+        err_name = str(payload.get("error") or "").strip()
+        err_msg = str(payload.get("message") or "").strip()
+        if err_name and err_msg:
+            return f"{err_name}: {err_msg}"
+        return err_msg or err_name
+    return str(payload or "").strip()
+
+
+def _parse_dump_json_output(stdout: str) -> _DumpJsonResult:
     text = (stdout or "").strip()
     if not text:
-        return []
+        return _DumpJsonResult()
 
     raw_entries: list[Any] = []
+    parsed_any_json = False
     try:
         parsed = json.loads(text)
+        parsed_any_json = True
         if isinstance(parsed, list):
-            # Could be a list of gallery-dl entries OR a single [tag, url, meta] tuple
+            # Could be a list of gallery-dl entries OR a single [tag, ...] tuple
             if (
                 len(parsed) >= 2
                 and isinstance(parsed[0], int)
@@ -272,20 +327,41 @@ def _parse_dump_json_items(stdout: str) -> list[tuple[str, dict[str, Any]]]:
                 continue
             try:
                 raw_entries.append(json.loads(stripped))
+                parsed_any_json = True
             except json.JSONDecodeError:
                 continue
 
-    media_items: list[tuple[str, dict[str, Any]]] = []
+    result = _DumpJsonResult(parsed_any_json=parsed_any_json)
     for entry in raw_entries:
         if isinstance(entry, dict):
             url = str(entry.get("url") or entry.get("media_url") or "")
-            media_items.append((url, entry))
-        elif isinstance(entry, (list, tuple)):
-            if len(entry) >= 3 and isinstance(entry[1], str) and isinstance(entry[2], dict):
-                media_items.append((entry[1], entry[2]))
+            result.media_items.append((url, entry))
+        elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            tag = entry[0]
+            if isinstance(tag, int) and not isinstance(tag, bool):
+                if tag == _GDL_MSG_ERROR:
+                    err_text = _format_dump_json_error(entry[1])
+                    if err_text:
+                        result.errors.append(err_text)
+                elif tag == _GDL_MSG_QUEUE:
+                    if isinstance(entry[1], str) and entry[1].strip():
+                        result.queue_urls.append(entry[1].strip())
+                elif tag == _GDL_MSG_URL:
+                    if len(entry) >= 3 and isinstance(entry[1], str) and isinstance(entry[2], dict):
+                        result.media_items.append((entry[1], entry[2]))
+                elif tag == _GDL_MSG_DIRECTORY:
+                    continue
+                else:
+                    continue
+            elif len(entry) >= 3 and isinstance(entry[1], str) and isinstance(entry[2], dict):
+                result.media_items.append((entry[1], entry[2]))
             elif len(entry) == 2 and isinstance(entry[1], dict) and entry[1].get("url"):
-                media_items.append((str(entry[1]["url"]), entry[1]))
-    return media_items
+                result.media_items.append((str(entry[1]["url"]), entry[1]))
+    return result
+
+
+def _parse_dump_json_items(stdout: str) -> list[tuple[str, dict[str, Any]]]:
+    return _parse_dump_json_output(stdout).media_items
 
 
 def _extract_username(meta: dict[str, Any], fallback: str) -> str:
@@ -315,117 +391,18 @@ def _extract_media_type(meta: dict[str, Any], url: str) -> str:
     return "photo"
 
 
-def probe_account_incremental(
-    username: str,
-    cfg: AppConfig,
+def _extract_stream_tweets(
+    raw_items: list[tuple[str, dict[str, Any]]],
     *,
-    completed_tweet_ids: set[str],
-    proxy_url: str | None = None,
-    cookies_file: Path | str | None = None,
-    limit: int = 0,
-    runner: Callable[..., Any] | None = None,
-) -> list[ProbedTweet]:
-    """Run gallery-dl --dump-json for an account, stopping after consecutive completed tweets."""
-    clean_user = str(username or "").strip().lstrip("@")
-    if not clean_user:
-        raise ValueError("username must not be empty")
-
-    _register_proxy_secret(proxy_url)
-    completed_set = {str(tid).strip() for tid in (completed_tweet_ids or set()) if str(tid).strip()}
-
-    resolved_cookies: Path | None = None
-    if cookies_file:
-        candidate = Path(cookies_file).expanduser()
-        if candidate.is_file():
-            resolved_cookies = candidate
-        else:
-            resolved_cookies = Path(str(cookies_file))
-    else:
-        resolved_cookies = materialize_cookies_file(cfg)
-
-    twitter_opts: dict[str, Any] = {
-        "videos": True,
-        "cards": False,
-        "quoted": False,
-        "conversations": False,
-        "pinned": True,
-        "replies": True,
-        "retweets": False,
-        "retries": 3,
-    }
-    if resolved_cookies is not None:
-        twitter_opts["cookies"] = str(resolved_cookies)
-
-    gdl_config: dict[str, Any] = {
-        "extractor": {
-            "twitter": twitter_opts,
-        },
-        "downloader": {
-            "retries": 3,
-        },
-        "output": {
-            "mode": "terminal",
-        },
-    }
-    if proxy_url:
-        gdl_config["extractor"]["proxy"] = proxy_url
-        gdl_config["downloader"]["proxy"] = proxy_url
-
-    base_tmp = Path(cfg.temp_dir) if cfg.temp_dir else Path(tempfile.gettempdir())
-    cfg_path = base_tmp / f".gdl_probe_{clean_user}_{uuid.uuid4().hex[:10]}.json"
-
-    try:
-        _write_secure_json(cfg_path, gdl_config)
-        cmd = [
-            sys.executable,
-            "-m",
-            "gallery_dl",
-            "--config",
-            str(cfg_path),
-            "--dump-json",
-        ]
-        if limit and int(limit) > 0:
-            cmd.extend(["--range", f"1-{int(limit)}"])
-        cmd.append(f"https://x.com/{clean_user}")
-
-        env = dict(os.environ)
-        env["PYTHONIOENCODING"] = "utf-8"
-
-        try:
-            returncode, stdout, stderr = _invoke_runner(runner, cmd, env)
-        except subprocess.TimeoutExpired as exc:
-            err_type, summary, retry_after = classify_download_error(
-                f"gallery-dl probe timed out: {exc}",
-                used_proxy=bool(proxy_url),
-            )
-            raise DownloadError(err_type, summary, retry_after_sec=retry_after) from exc
-        except OSError as exc:
-            err_type, summary, retry_after = classify_download_error(
-                str(exc),
-                used_proxy=bool(proxy_url),
-            )
-            raise DownloadError(err_type, summary, retry_after_sec=retry_after) from exc
-    finally:
-        try:
-            cfg_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    if returncode != 0:
-        err_text = (stderr or stdout or f"gallery-dl exited with code {returncode}").strip()
-        err_type, summary, retry_after = classify_download_error(
-            err_text,
-            used_proxy=bool(proxy_url),
-        )
-        raise DownloadError(err_type, summary, retry_after_sec=retry_after)
-
-    raw_items = _parse_dump_json_items(stdout)
-    if not raw_items:
-        return []
-
-    # Group media items by tweet_id preserving encounter order.
+    clean_user: str,
+    cfg: AppConfig,
+    completed_set: set[str],
+    emitted_tweet_ids: set[str],
+) -> tuple[list[ProbedTweet], int]:
+    """Group media items by tweet_id and apply completed/stop_after_skips truncation."""
     tweet_order: list[str] = []
     grouped_media: dict[str, list[ProbedMedia]] = {}
+    seen_media_urls: dict[str, set[str]] = {}
     tweet_urls: dict[str, str] = {}
     tweet_dates: dict[str, str] = {}
     tweet_users: dict[str, str] = {}
@@ -444,6 +421,7 @@ def probe_account_incremental(
         if tid not in grouped_media:
             tweet_order.append(tid)
             grouped_media[tid] = []
+            seen_media_urls[tid] = set()
             tweet_users[tid] = t_user
             tweet_dates[tid] = t_date
             tweet_urls[tid] = (
@@ -452,6 +430,11 @@ def probe_account_incremental(
             )
         elif not tweet_dates[tid] and t_date:
             tweet_dates[tid] = t_date
+
+        if url:
+            if url in seen_media_urls[tid]:
+                continue
+            seen_media_urls[tid].add(url)
 
         media_list = grouped_media[tid]
         media_index = _safe_int(meta.get("num") or meta.get("media_index"), len(media_list) + 1)
@@ -491,11 +474,13 @@ def probe_account_incremental(
         )
 
     probed_tweets: list[ProbedTweet] = []
+    skipped_count = 0
     consecutive_skips = 0
     stop_after = max(0, int(cfg.stop_after_skips or 0))
 
     for tid in tweet_order:
         if tid in completed_set:
+            skipped_count += 1
             consecutive_skips += 1
             if stop_after > 0 and consecutive_skips >= stop_after:
                 logger.info(
@@ -506,7 +491,11 @@ def probe_account_incremental(
                 break
             continue
 
+        if tid in emitted_tweet_ids:
+            continue
+
         consecutive_skips = 0
+        emitted_tweet_ids.add(tid)
         media_list = grouped_media[tid]
         probed_tweets.append(
             ProbedTweet(
@@ -522,11 +511,185 @@ def probe_account_incremental(
             )
         )
 
+    return probed_tweets, skipped_count
+
+
+def probe_account_incremental(
+    username: str,
+    cfg: AppConfig,
+    *,
+    completed_tweet_ids: set[str],
+    proxy_url: str | None = None,
+    cookies_file: Path | str | None = None,
+    limit: int = 0,
+    runner: Callable[..., Any] | None = None,
+) -> list[ProbedTweet]:
+    """Run gallery-dl --dump-json for an account, following Queue stubs and stopping after consecutive completed tweets."""
+    clean_user = str(username or "").strip().lstrip("@")
+    if not clean_user:
+        raise ValueError("username must not be empty")
+
+    _register_proxy_secret(proxy_url)
+    completed_set = {str(tid).strip() for tid in (completed_tweet_ids or set()) if str(tid).strip()}
+
+    resolved_cookies: Path | None = None
+    if cookies_file:
+        candidate = Path(cookies_file).expanduser()
+        if candidate.is_file():
+            resolved_cookies = candidate
+        else:
+            resolved_cookies = Path(str(cookies_file))
+    else:
+        resolved_cookies = materialize_cookies_file(cfg)
+
+    twitter_opts: dict[str, Any] = {
+        "include": ["tweets"],
+        "videos": True,
+        "cards": False,
+        "quoted": False,
+        "conversations": False,
+        "pinned": True,
+        "replies": True,
+        "retweets": False,
+        "retries": 3,
+    }
+    if resolved_cookies is not None:
+        twitter_opts["cookies"] = str(resolved_cookies)
+
+    gdl_config: dict[str, Any] = {
+        "extractor": {
+            "twitter": twitter_opts,
+        },
+        "downloader": {
+            "retries": 3,
+        },
+        "output": {
+            "mode": "terminal",
+        },
+    }
+    if proxy_url:
+        gdl_config["extractor"]["proxy"] = proxy_url
+        gdl_config["downloader"]["proxy"] = proxy_url
+
+    base_tmp = Path(cfg.temp_dir) if cfg.temp_dir else Path(tempfile.gettempdir())
+    cfg_path = base_tmp / f".gdl_probe_{clean_user}_{uuid.uuid4().hex[:10]}.json"
+
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    root_url = f"https://x.com/{clean_user}"
+    pending_urls: deque[tuple[str, int]] = deque([(root_url, 0)])
+    visited_urls: set[str] = {_normalize_queue_url(root_url)}
+    followed_count = 0
+
+    probed_tweets: list[ProbedTweet] = []
+    emitted_tweet_ids: set[str] = set()
+    total_skipped = 0
+
+    try:
+        _write_secure_json(cfg_path, gdl_config)
+        while pending_urls:
+            target_url, depth = pending_urls.popleft()
+            cmd = [
+                sys.executable,
+                "-m",
+                "gallery_dl",
+                "--config",
+                str(cfg_path),
+                "--dump-json",
+            ]
+            if limit and int(limit) > 0:
+                cmd.extend(["--range", f"1-{int(limit)}"])
+            cmd.append(target_url)
+
+            try:
+                returncode, stdout, stderr = _invoke_runner(runner, cmd, env)
+            except subprocess.TimeoutExpired as exc:
+                err_type, summary, retry_after = classify_download_error(
+                    f"gallery-dl probe timed out: {exc}",
+                    used_proxy=bool(proxy_url),
+                )
+                raise DownloadError(err_type, summary, retry_after_sec=retry_after) from exc
+            except OSError as exc:
+                err_type, summary, retry_after = classify_download_error(
+                    str(exc),
+                    used_proxy=bool(proxy_url),
+                )
+                raise DownloadError(err_type, summary, retry_after_sec=retry_after) from exc
+
+            parsed = _parse_dump_json_output(stdout)
+
+            if returncode != 0:
+                err_parts = [p for p in (stderr.strip(), "; ".join(parsed.errors)) if p]
+                err_text = " | ".join(err_parts) if err_parts else (
+                    stdout.strip() or f"gallery-dl exited with code {returncode}"
+                )
+                err_type, summary, retry_after = classify_download_error(
+                    err_text,
+                    used_proxy=bool(proxy_url),
+                )
+                raise DownloadError(err_type, summary, retry_after_sec=retry_after)
+
+            if parsed.errors:
+                err_parts = list(parsed.errors)
+                stderr_text = stderr.strip()
+                if stderr_text and stderr_text not in " | ".join(err_parts):
+                    err_parts.append(stderr_text)
+                err_type, summary, retry_after = classify_download_error(
+                    " | ".join(err_parts),
+                    used_proxy=bool(proxy_url),
+                )
+                raise DownloadError(err_type, summary, retry_after_sec=retry_after)
+
+            if not parsed.media_items and not parsed.queue_urls:
+                stderr_text = stderr.strip()
+                if stderr_text:
+                    err_type, summary, retry_after = classify_download_error(
+                        stderr_text,
+                        used_proxy=bool(proxy_url),
+                    )
+                    if err_type != ErrorType.UNKNOWN or "[error]" in stderr_text.lower():
+                        raise DownloadError(err_type, summary, retry_after_sec=retry_after)
+                elif stdout.strip() and not parsed.parsed_any_json:
+                    err_type, summary, retry_after = classify_download_error(
+                        stdout.strip(),
+                        used_proxy=bool(proxy_url),
+                    )
+                    if err_type != ErrorType.UNKNOWN:
+                        raise DownloadError(err_type, summary, retry_after_sec=retry_after)
+                continue
+
+            if parsed.media_items:
+                stream_tweets, stream_skipped = _extract_stream_tweets(
+                    parsed.media_items,
+                    clean_user=clean_user,
+                    cfg=cfg,
+                    completed_set=completed_set,
+                    emitted_tweet_ids=emitted_tweet_ids,
+                )
+                probed_tweets.extend(stream_tweets)
+                total_skipped += stream_skipped
+            elif parsed.queue_urls and depth < _MAX_QUEUE_DEPTH:
+                for qurl in parsed.queue_urls:
+                    if followed_count >= _MAX_QUEUE_URLS:
+                        break
+                    norm = _normalize_queue_url(qurl)
+                    if not norm or norm in visited_urls or not _is_allowed_queue_url(qurl):
+                        continue
+                    visited_urls.add(norm)
+                    followed_count += 1
+                    pending_urls.append((qurl, depth + 1))
+    finally:
+        try:
+            cfg_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     logger.debug(
         "Probed @%s: %d new tweets (skipped %d total completed)",
         redact_text(clean_user),
         len(probed_tweets),
-        len(tweet_order) - len(probed_tweets),
+        total_skipped,
     )
     return probed_tweets
 

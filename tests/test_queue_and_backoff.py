@@ -48,8 +48,12 @@ class ErrorsAndBackoffTests(unittest.TestCase):
         self.assertNotIn("my_secret_cookie_val", summary)
 
         self.assertEqual(classify_download_error("404 User not found")[0], ErrorType.NOT_FOUND_404)
+        self.assertEqual(classify_download_error("NotFoundError: Requested user could not be found")[0], ErrorType.NOT_FOUND_404)
         self.assertEqual(classify_download_error("401 Unauthorized: Could not authenticate")[0], ErrorType.AUTH_COOKIE_EXPIRED)
+        self.assertEqual(classify_download_error("authenticated cookies needed to access this timeline")[0], ErrorType.AUTH_COOKIE_EXPIRED)
         self.assertEqual(classify_download_error("403 You are unable to view this Tweet (protected)")[0], ErrorType.PROTECTED_ACCOUNT_BLOCKED)
+        self.assertEqual(classify_download_error("AuthorizationError: shishi77466 blocked your account")[0], ErrorType.PROTECTED_ACCOUNT_BLOCKED)
+        self.assertEqual(classify_download_error("AbortExtraction: Unable to retrieve Tweets from this timeline")[0], ErrorType.PROTECTED_ACCOUNT_BLOCKED)
         self.assertEqual(classify_download_error("Connection refused", used_proxy=True)[0], ErrorType.PROXY_ERROR)
         self.assertEqual(classify_download_error("407 Proxy Authentication Required")[0], ErrorType.PROXY_ERROR)
         self.assertEqual(classify_download_error("ReadTimeout: HTTPSConnectionPool timed out")[0], ErrorType.NETWORK_TIMEOUT)
