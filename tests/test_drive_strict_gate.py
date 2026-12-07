@@ -20,6 +20,8 @@ from xdl.drive_uploader import (
     UploadedFileRecord,
     extract_tweet_month,
     format_archive_subpath,
+    resolve_rclone_profile,
+    seed_store_from_drive,
 )
 from xdl.errors import DriveUploadError, ErrorType
 
@@ -428,6 +430,158 @@ class DriveStrictGateTests(unittest.TestCase):
         # Best-effort: does not propagate exceptions
         with mock.patch("x_downloader.mark_media_cloud_synced", side_effect=RuntimeError("db locked")):
             self.assertEqual(uploader.sync_legacy_ledger("alice", "1001", records), 0)
+
+    def test_rclone_profile_flags_injected_in_upload_cmd(self) -> None:
+        self._write_rclone_conf(with_token=False)
+        local_file = self._make_stage_file("alice_2026-11-30_1009_001.mp4")
+
+        cons = resolve_rclone_profile("conservative")
+        self.assertEqual(cons["transfers"], 2)
+        self.assertEqual(cons["buffer_size"], "4M")
+        self.assertEqual(cons["drive_chunk_size"], "16M")
+
+        flex_cfg = AppConfig(
+            node_role="flexus",
+            xdl_home=self.xdl_home,
+            temp_dir=self.temp_dir,
+            rclone_config_path=self.rclone_conf,
+            queue_db_path=self.xdl_home / "queue_prof.sqlite3",
+        )
+        self.assertEqual(flex_cfg.gdrive_upload_profile, "conservative")
+
+        captured_cmds: list[list[str]] = []
+
+        def fake_rclone(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            if cmd[1] == "lsjson":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps(
+                        [{"Name": local_file.name, "ID": "FID_1009", "Size": 10, "IsDir": False}]
+                    ),
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        uploader = DriveUploader(flex_cfg, rclone_runner=fake_rclone)
+        uploader.upload_and_verify([local_file], username="alice", tweet_id="1009", tweet_date="2026-11-30")
+        copy_cmd = captured_cmds[0]
+        self.assertEqual(copy_cmd[1], "copy")
+        self.assertEqual(copy_cmd[copy_cmd.index("--transfers") + 1], "2")
+        self.assertEqual(copy_cmd[copy_cmd.index("--buffer-size") + 1], "4M")
+        self.assertEqual(copy_cmd[copy_cmd.index("--drive-chunk-size") + 1], "16M")
+
+    def test_seed_store_from_drive_primary_and_extra_root_prevents_resync(self) -> None:
+        self._write_rclone_conf(with_token=False)
+        self.store.upsert_account("alice", protected=True, enabled=True)
+
+        def fake_rclone(cmd, **kwargs):
+            target = next((part for part in cmd if part.startswith("gdrive:")), "")
+            if target == "gdrive:X视频归档":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps([
+                        {
+                            "Path": "@alice/2026-11/alice_2026-11-01_1900000000000001_001.mp4",
+                            "Name": "alice_2026-11-01_1900000000000001_001.mp4",
+                            "ID": "FID_A1",
+                            "Size": 5000,
+                            "MimeType": "video/mp4",
+                            "IsDir": False,
+                        },
+                        {
+                            "Path": "@alice/2026-11/alice_2026-11-01_1900000000000001_002.jpg",
+                            "Name": "alice_2026-11-01_1900000000000001_002.jpg",
+                            "ID": "FID_A2",
+                            "Size": 800,
+                            "MimeType": "image/jpeg",
+                            "IsDir": False,
+                        },
+                        {
+                            "Path": "@bob/2026-10/bob_2026-10-15_1800000000000009_001.jpg",
+                            "Name": "bob_2026-10-15_1800000000000009_001.jpg",
+                            "ID": "FID_B9",
+                            "Size": 1200,
+                            "MimeType": "image/jpeg",
+                            "IsDir": False,
+                        },
+                    ]),
+                    stderr="",
+                )
+            if target == "gdrive:X_Download":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps([
+                        {
+                            "Path": "alice/alice_2025-09-10_1700000000000005_001.mp4",
+                            "Name": "alice_2025-09-10_1700000000000005_001.mp4",
+                            "ID": "FID_A_OLD",
+                            "Size": 9000,
+                            "MimeType": "video/mp4",
+                            "IsDir": False,
+                        }
+                    ]),
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=1, stdout="", stderr="directory not found")
+
+        uploader = DriveUploader(self.cfg, rclone_runner=fake_rclone)
+        with mock.patch.object(uploader, "sync_legacy_ledger", return_value=1) as mock_legacy:
+            dry = seed_store_from_drive(
+                self.store,
+                self.cfg,
+                uploader=uploader,
+                extra_roots=["X_Download", "MissingLegacyRoot"],
+                dry_run=True,
+            )
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["tweets_found"], 3)
+            self.assertEqual(dry["tweets_seeded"], 3)
+            self.assertFalse(self.store.is_tweet_completed("1900000000000001"))
+
+            res = seed_store_from_drive(
+                self.store,
+                self.cfg,
+                uploader=uploader,
+                extra_roots=["X_Download", "MissingLegacyRoot"],
+                dry_run=False,
+            )
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["files_scanned"], 4)
+        self.assertEqual(res["tweets_found"], 3)
+        self.assertEqual(res["tweets_seeded"], 3)
+        self.assertEqual(res["accounts_found"], 2)
+        self.assertEqual(res["accounts_marked_backfilled"], 2)
+        self.assertEqual(mock_legacy.call_count, 3)
+
+        # Completed tweets & backfill markers populated; existing protected flag on alice preserved!
+        self.assertTrue(self.store.is_tweet_completed("1900000000000001"))
+        self.assertTrue(self.store.is_tweet_completed("1700000000000005"))
+        self.assertTrue(self.store.is_tweet_completed("1800000000000009"))
+        alice = self.store.get_account("alice")
+        assert alice is not None
+        self.assertEqual(alice["backfill_completed"], 1)
+        self.assertEqual(alice["protected"], 1)
+        self.assertEqual(alice["last_tweet_id"], "1900000000000001")
+        bob = self.store.get_account("bob")
+        assert bob is not None
+        self.assertEqual(bob["backfill_completed"], 1)
+        self.assertEqual(bob["last_tweet_id"], "1800000000000009")
+
+        # Enqueue attempt for seeded tweet must return None (deduped!)
+        self.assertIsNone(self.store.enqueue_tweet_task("alice", "1900000000000001"))
+
+        # Re-seeding is idempotent
+        with mock.patch.object(uploader, "sync_legacy_ledger", return_value=0):
+            res2 = seed_store_from_drive(
+                self.store,
+                self.cfg,
+                uploader=uploader,
+                extra_roots=["X_Download"],
+            )
+        self.assertEqual(res2["tweets_seeded"], 0)
+        self.assertEqual(res2["tweets_already_present"], 3)
 
 
 if __name__ == "__main__":

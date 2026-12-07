@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from xdl.config import AppConfig
+from xdl.db import QueueStore
 from xdl.errors import DriveUploadError, ErrorType, classify_drive_error
 from xdl.proxy_router import ProxyRouter
 from xdl.redact import register_secrets
@@ -28,6 +29,51 @@ logger = logging.getLogger("xdl.drive_uploader")
 
 _TWITTER_SNOWFLAKE_EPOCH_MS = 1288834974657
 _YYYY_MM_RE = re.compile(r"^(\d{4}-\d{2})")
+_MEDIA_NAME_RE = re.compile(
+    r"^(?P<user>[A-Za-z0-9_]{1,15})_"
+    r"(?P<date>\d{4}-\d{2}-\d{2})"
+    r"(?:[ T]\d{2}[:_-]\d{2}[:_-]\d{2})?_"
+    r"(?P<tweet>\d{15,20})_"
+    r"(?P<num>\d+)\.(?P<ext>[A-Za-z0-9]+)$"
+)
+_USER_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+
+_RCLONE_UPLOAD_PROFILES: dict[str, dict[str, Any]] = {
+    "conservative": {
+        "transfers": 2,
+        "checkers": 4,
+        "buffer_size": "4M",
+        "drive_chunk_size": "16M",
+        "pacer_min_sleep": "50ms",
+        "pacer_burst": 100,
+    },
+    "balanced": {
+        "transfers": 3,
+        "checkers": 6,
+        "buffer_size": "8M",
+        "drive_chunk_size": "32M",
+        "pacer_min_sleep": "10ms",
+        "pacer_burst": 200,
+    },
+    "fast": {
+        "transfers": 6,
+        "checkers": 12,
+        "buffer_size": "16M",
+        "drive_chunk_size": "128M",
+        "pacer_min_sleep": "10ms",
+        "pacer_burst": 200,
+    },
+}
+
+
+def resolve_rclone_profile(profile: str | None) -> dict[str, Any]:
+    """Return rclone transfer/buffer/chunk tuning parameters for conservative/balanced/fast."""
+    key = str(profile or "balanced").strip().lower()
+    if key not in _RCLONE_UPLOAD_PROFILES:
+        key = "balanced"
+    cfg = dict(_RCLONE_UPLOAD_PROFILES[key])
+    cfg["profile"] = key
+    return cfg
 
 
 @dataclass
@@ -504,6 +550,7 @@ class DriveUploader:
         for path in files:
             by_parent.setdefault(path.parent, []).append(path)
 
+        tuning = resolve_rclone_profile(getattr(self.cfg, "gdrive_upload_profile", "balanced"))
         for parent_dir, grp in by_parent.items():
             cmd = [
                 self.rclone_bin,
@@ -513,6 +560,18 @@ class DriveUploader:
                 "--config",
                 str(self.cfg.rclone_config_path),
                 "--checksum",
+                "--transfers",
+                str(tuning["transfers"]),
+                "--checkers",
+                str(tuning["checkers"]),
+                "--buffer-size",
+                str(tuning["buffer_size"]),
+                "--drive-chunk-size",
+                str(tuning["drive_chunk_size"]),
+                "--drive-pacer-min-sleep",
+                str(tuning["pacer_min_sleep"]),
+                "--drive-pacer-burst",
+                str(tuning["pacer_burst"]),
             ]
             for f in grp:
                 cmd.extend(["--include", f"/{f.name}"])
@@ -590,10 +649,293 @@ class DriveUploader:
             logger.warning("Best-effort legacy ledger sync failed for @%s tweet %s: %s", clean_user, tweet_id, exc)
             return 0
 
+    def list_remote_archive_files(
+        self,
+        *,
+        root_dir: str | None = None,
+        user: str | None = None,
+        ignore_not_found: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Recursively list archived media files on Google Drive with file_id and web_view_link."""
+        remote = str(self.cfg.rclone_remote or "gdrive").strip().rstrip(":")
+        target_root = str(
+            self.cfg.gdrive_root_dir if root_dir is None else root_dir
+        ).strip().strip("/")
+        clean_user = str(user or "").strip().lstrip("@")
+        if clean_user:
+            # Scan @user subfolder when scoping to a single creator under root
+            base_path = f"{target_root}/@{clean_user}" if target_root else f"@{clean_user}"
+        else:
+            base_path = target_root
+        remote_target = f"{remote}:{base_path}" if base_path else f"{remote}:"
+
+        env = ProxyRouter.drive_env_without_proxy()
+        cmd = [
+            self.rclone_bin,
+            "lsjson",
+            "-R",
+            "--files-only",
+            "--fast-list",
+            remote_target,
+            "--config",
+            str(self.cfg.rclone_config_path),
+        ]
+        try:
+            rc, stdout, stderr = _invoke_rclone(self._rclone_runner, cmd, env, timeout_sec=600)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            err_type, summary = classify_drive_error(str(exc))
+            raise DriveUploadError(err_type, summary) from exc
+
+        if rc != 0:
+            err_text = (stderr or stdout or f"rclone lsjson exited with code {rc}").strip()
+            err_type, summary = classify_drive_error(err_text)
+            lower_err = err_text.lower()
+            is_missing_dir = err_type == ErrorType.NOT_FOUND_404 or any(
+                tok in lower_err
+                for tok in ("directory not found", "not found", "doesn't exist", "no such file", "404")
+            )
+            if ignore_not_found and is_missing_dir:
+                return []
+            raise DriveUploadError(err_type, summary)
+
+        try:
+            parsed = json.loads(stdout) if stdout.strip() else []
+        except json.JSONDecodeError as exc:
+            raise DriveUploadError(
+                ErrorType.DRIVE_LINK_VERIFY_FAILED,
+                f"Invalid JSON from rclone lsjson during archive scan: {exc}",
+            ) from exc
+
+        if not isinstance(parsed, list):
+            return []
+
+        results: list[dict[str, Any]] = []
+        for entry in parsed:
+            if not isinstance(entry, dict) or entry.get("IsDir"):
+                continue
+            rel_path = str(entry.get("Path") or entry.get("Name") or "").strip().replace("\\", "/").lstrip("/")
+            filename = str(entry.get("Name") or (rel_path.rsplit("/", 1)[-1] if rel_path else "")).strip()
+            file_id = str(entry.get("ID") or "").strip()
+            size_bytes = _safe_int(entry.get("Size"), 0)
+            if not filename or not file_id or size_bytes <= 0:
+                continue
+
+            match = _MEDIA_NAME_RE.match(filename)
+            parsed_user = ""
+            tweet_id = ""
+            tweet_date = ""
+            media_index = 0
+            if match:
+                parsed_user = match.group("user")
+                tweet_date = match.group("date")
+                tweet_id = match.group("tweet")
+                media_index = _safe_int(match.group("num"), 0)
+            else:
+                parts = [p for p in rel_path.split("/") if p]
+                if parts:
+                    cand = parts[0].lstrip("@")
+                    if _USER_NAME_RE.fullmatch(cand):
+                        parsed_user = cand
+                if not parsed_user and clean_user:
+                    parsed_user = clean_user
+
+            if clean_user and parsed_user.lower() != clean_user.lower():
+                continue
+
+            drive_path = f"{remote_target.rstrip('/')}/{rel_path}" if base_path else f"{remote}:{rel_path}"
+            web_view_link = f"https://drive.google.com/file/d/{quote(file_id, safe='')}/view"
+            mime_type = (
+                str(entry.get("MimeType") or "").strip()
+                or mimetypes.guess_type(filename)[0]
+                or "application/octet-stream"
+            )
+            results.append(
+                {
+                    "path": rel_path,
+                    "filename": filename,
+                    "username": parsed_user,
+                    "tweet_id": tweet_id,
+                    "tweet_date": tweet_date,
+                    "media_index": media_index,
+                    "file_id": file_id,
+                    "web_view_link": web_view_link,
+                    "size_bytes": size_bytes,
+                    "mime_type": mime_type,
+                    "drive_path": drive_path,
+                }
+            )
+        return results
+
+
+def _tweet_id_sort_key(tweet_id: str) -> tuple[int, str]:
+    raw = str(tweet_id or "").strip()
+    return (int(raw), raw) if raw.isdigit() else (0, raw)
+
+
+def seed_store_from_drive(
+    store: QueueStore,
+    cfg: AppConfig,
+    *,
+    uploader: DriveUploader | None = None,
+    extra_roots: list[str] | None = None,
+    user: str | None = None,
+    mark_backfill_completed: bool = True,
+    sync_legacy_ledger: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Rebuild QueueStore completed_tweets & account backfill markers from Google Drive."""
+    active_uploader = uploader or DriveUploader(cfg)
+    primary_root = str(cfg.gdrive_root_dir or "X视频归档").strip().strip("/")
+    roots: list[str] = []
+    seen_roots: set[str] = set()
+    for raw_root in [primary_root, *(extra_roots or ())]:
+        cleaned = str(raw_root or "").strip().strip("/")
+        if cleaned and cleaned not in seen_roots:
+            seen_roots.add(cleaned)
+            roots.append(cleaned)
+
+    grouped_tweets: dict[tuple[str, str], dict[str, Any]] = {}
+    accounts_seen: dict[str, str] = {}
+    files_scanned = 0
+    unparsed_files = 0
+    roots_scanned: list[str] = []
+
+    for idx, root in enumerate(roots):
+        entries = active_uploader.list_remote_archive_files(
+            root_dir=root,
+            user=user,
+            ignore_not_found=(idx > 0),
+        )
+        roots_scanned.append(root)
+        for item in entries:
+            files_scanned += 1
+            uname = str(item.get("username") or "").strip().lstrip("@")
+            tid = str(item.get("tweet_id") or "").strip()
+            if not uname or not tid:
+                unparsed_files += 1
+                continue
+            ukey = uname.lower()
+            accounts_seen.setdefault(ukey, uname)
+            bucket = grouped_tweets.setdefault(
+                (ukey, tid),
+                {
+                    "username": accounts_seen[ukey],
+                    "tweet_id": tid,
+                    "tweet_date": str(item.get("tweet_date") or ""),
+                    "files": [],
+                    "records": [],
+                },
+            )
+            if not bucket["tweet_date"] and item.get("tweet_date"):
+                bucket["tweet_date"] = str(item["tweet_date"])
+            bucket["files"].append(
+                {
+                    "filename": item["filename"],
+                    "file_id": item["file_id"],
+                    "web_view_link": item["web_view_link"],
+                    "drive_path": item["drive_path"],
+                    "size_bytes": int(item["size_bytes"]),
+                    "mime_type": item["mime_type"],
+                    "_media_index": int(item.get("media_index") or 0),
+                }
+            )
+            bucket["records"].append(
+                UploadedFileRecord(
+                    filename=item["filename"],
+                    file_id=item["file_id"],
+                    web_view_link=item["web_view_link"],
+                    drive_path=item["drive_path"],
+                    size_bytes=int(item["size_bytes"]),
+                    mime_type=item["mime_type"],
+                )
+            )
+
+    tweets_seeded = 0
+    tweets_already_present = 0
+    accounts_marked_backfilled = 0
+    per_account: dict[str, dict[str, Any]] = {}
+
+    for (_ukey, _tid), bucket in sorted(
+        grouped_tweets.items(),
+        key=lambda kv: (kv[0][0], _tweet_id_sort_key(kv[0][1])),
+    ):
+        uname = bucket["username"]
+        tid = bucket["tweet_id"]
+        files_sorted = sorted(
+            bucket["files"],
+            key=lambda f: (int(f.pop("_media_index", 0)), f["filename"]),
+        )
+        primary_url = files_sorted[0]["web_view_link"]
+        total_bytes = sum(int(f["size_bytes"]) for f in files_sorted)
+
+        acct_stats = per_account.setdefault(
+            uname.lower(),
+            {"username": uname, "tweets": 0, "seeded": 0, "files": 0, "max_tweet_id": ""},
+        )
+        acct_stats["tweets"] += 1
+        acct_stats["files"] += len(files_sorted)
+        if not acct_stats["max_tweet_id"] or _tweet_id_sort_key(tid) > _tweet_id_sort_key(acct_stats["max_tweet_id"]):
+            acct_stats["max_tweet_id"] = tid
+
+        if dry_run:
+            if not store.is_tweet_completed(tid):
+                tweets_seeded += 1
+                acct_stats["seeded"] += 1
+            else:
+                tweets_already_present += 1
+            continue
+
+        inserted = store.seed_completed_tweet(
+            tweet_id=tid,
+            username=uname,
+            drive_primary_url=primary_url,
+            files=files_sorted,
+            tweet_created_at=bucket["tweet_date"],
+            total_bytes=total_bytes,
+            completed_by="drive_seed",
+        )
+        if inserted:
+            tweets_seeded += 1
+            acct_stats["seeded"] += 1
+        else:
+            tweets_already_present += 1
+
+        if sync_legacy_ledger:
+            active_uploader.sync_legacy_ledger(uname, tid, bucket["records"])
+
+    if not dry_run:
+        for ukey, acct_stats in per_account.items():
+            uname = acct_stats["username"]
+            store.upsert_account(
+                uname,
+                enabled=True,
+                protected=True if ukey in cfg.protected_accounts else None,
+            )
+            if mark_backfill_completed:
+                store.mark_account_backfill_completed(uname, completed=True)
+                store.update_account_sync_marker(uname, last_tweet_id=acct_stats["max_tweet_id"])
+                accounts_marked_backfilled += 1
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "roots_scanned": roots_scanned,
+        "files_scanned": files_scanned,
+        "tweets_found": len(grouped_tweets),
+        "tweets_seeded": tweets_seeded,
+        "tweets_already_present": tweets_already_present,
+        "accounts_found": len(per_account),
+        "accounts_marked_backfilled": accounts_marked_backfilled,
+        "unparsed_files": unparsed_files,
+        "per_account": list(per_account.values()),
+    }
+
 
 __all__ = [
     "DriveUploader",
     "UploadedFileRecord",
     "extract_tweet_month",
     "format_archive_subpath",
+    "resolve_rclone_profile",
+    "seed_store_from_drive",
 ]

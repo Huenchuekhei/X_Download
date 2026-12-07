@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Update HK Flexus repo via git pull, sync Python deps, and restart running services.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,7 +10,9 @@ xdl_load_env
 xdl_init_paths
 
 WAS_RUNNING=0
-if xdl_pid_alive "${XDL_RUN_DIR}/sg1-supervisor.pid"; then
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xdl-scheduler.service 2>/dev/null; then
+  WAS_RUNNING=1
+elif xdl_pid_alive "${XDL_RUN_DIR}/flexus-scheduler-sup.pid" || xdl_pid_alive "${XDL_RUN_DIR}/flexus-proxy-sup.pid"; then
   WAS_RUNNING=1
 fi
 
@@ -23,9 +26,9 @@ if xdl_detect_python 2>/dev/null; then
 fi
 
 if [[ "$WAS_RUNNING" -eq 1 ]]; then
-  xdl_log "Restarting sg-1 services..."
+  xdl_log "Restarting HK Flexus services..."
   "${SCRIPT_DIR}/stop.sh"
   "${SCRIPT_DIR}/start.sh"
 else
-  xdl_log "sg-1 was not running; update complete."
+  xdl_log "Services were not running; update complete."
 fi

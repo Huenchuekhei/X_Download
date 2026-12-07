@@ -3,6 +3,7 @@
 #   1. 407 Proxy Authentication Required when unauthenticated
 #   2. 403 Forbidden for non-X domain (example.com)
 #   3. Successful tunnel connectivity to X domain (x.com)
+# Also prints Box-side egress IP discovery and remote proxy check commands.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -101,5 +102,18 @@ with ctx.wrap_socket(s3, server_hostname="x.com") as tls_sock:
         print("FAIL: Did not receive valid HTTPS response through tunnel", file=sys.stderr)
         sys.exit(1)
 
-print("PASS: HK egress proxy verification succeeded (407 unauth, 403 non-X, 200 x.com).")
+print("PASS: Local HK egress proxy verification succeeded (407 unauth, 403 non-X, 200 x.com).")
 PY
+
+cat <<EOF
+
+Next step for Box-to-Flexus proxy connectivity:
+1. Query Box egress IP (wake -> check IP -> sleep):
+     simular-box wake main && simular-box exec -c "curl -s https://ifconfig.me" ; simular-box sleep main
+2. Allow ONLY that Box IP on TCP ${TARGET_PORT} in:
+   - Huawei Cloud Security Group
+   - ufw (ufw allow from <BOX_IP> to any port ${TARGET_PORT} proto tcp)
+   - ${REPO_DIR}/.env -> HK_PROXY_ALLOWED_SOURCE_IPS=<BOX_IP> (then restart xdl-proxy)
+3. Verify Box can reach Flexus proxy before running heavy protected tasks:
+   (wake Box -> curl -I --proxy http://<user>:<pass>@${HK_PROXY_HOST:-183.87.153.212}:${TARGET_PORT} https://x.com -> sleep Box)
+EOF

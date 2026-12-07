@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# No-systemd watchdog supervisor for sg-1 scheduler.
-# Guarantees single instance via flock, exponential restart backoff, and SIGTERM cleanup.
+# Nohup watchdog fallback supervisor for HK Flexus (scheduler | proxy | webui).
 set -euo pipefail
 
+ROLE="${1:-scheduler}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../common.sh
 source "${SCRIPT_DIR}/../common.sh"
@@ -11,14 +11,38 @@ xdl_load_env
 xdl_detect_python
 xdl_init_paths
 
-LOCK_FILE="${XDL_RUN_DIR}/sg1-supervisor.lock"
-SUP_PID_FILE="${XDL_RUN_DIR}/sg1-supervisor.pid"
-CHILD_PID_FILE="${XDL_RUN_DIR}/sg1-scheduler.pid"
-SCHEDULER_LOG="${XDL_LOG_DIR}/sg1-scheduler.log"
+case "$ROLE" in
+  scheduler)
+    LOCK_FILE="${XDL_RUN_DIR}/flexus-scheduler-sup.lock"
+    SUP_PID_FILE="${XDL_RUN_DIR}/flexus-scheduler-sup.pid"
+    CHILD_PID_FILE="${XDL_RUN_DIR}/flexus-scheduler.pid"
+    LOG_FILE="${XDL_LOG_DIR}/flexus-scheduler.log"
+    CMD=("$PYTHON_BIN" -m xdl.scheduler)
+    ;;
+  proxy)
+    LOCK_FILE="${XDL_RUN_DIR}/flexus-proxy-sup.lock"
+    SUP_PID_FILE="${XDL_RUN_DIR}/flexus-proxy-sup.pid"
+    CHILD_PID_FILE="${XDL_RUN_DIR}/flexus-proxy.pid"
+    LOG_FILE="${XDL_LOG_DIR}/flexus-egress-proxy.log"
+    CMD=("$PYTHON_BIN" -m xdl.egress_proxy)
+    ;;
+  webui)
+    LOCK_FILE="${XDL_RUN_DIR}/flexus-webui-sup.lock"
+    SUP_PID_FILE="${XDL_RUN_DIR}/flexus-webui-sup.pid"
+    CHILD_PID_FILE="${XDL_RUN_DIR}/flexus-webui.pid"
+    LOG_FILE="${XDL_LOG_DIR}/flexus-webui.log"
+    export XDL_CLOUD_MODE="${XDL_CLOUD_MODE:-true}"
+    CMD=("$PYTHON_BIN" "${REPO_DIR}/xdl_gui.py" --web --cloud --headless --host "${XDL_WEB_HOST:-0.0.0.0}" --port "${XDL_WEB_PORT:-8765}")
+    ;;
+  *)
+    xdl_err "Unknown supervisor role: ${ROLE} (expected scheduler | proxy | webui)"
+    exit 2
+    ;;
+esac
 
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
-  xdl_err "sg-1 supervisor is already running (lock held: ${LOCK_FILE})."
+  xdl_err "Flexus ${ROLE} supervisor is already running (lock held: ${LOCK_FILE})."
   exit 1
 fi
 
@@ -31,7 +55,7 @@ CHILD_PID=""
 cleanup() {
   STOP_REQUESTED=1
   if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
-    xdl_log "Supervisor forwarding SIGTERM to scheduler (PID ${CHILD_PID})..."
+    xdl_log "Supervisor(${ROLE}) forwarding SIGTERM to PID ${CHILD_PID}..."
     kill -TERM "$CHILD_PID" 2>/dev/null || true
     local waited=0
     while kill -0 "$CHILD_PID" 2>/dev/null && [[ "$waited" -lt 15 ]]; do
@@ -60,13 +84,11 @@ MAX_BACKOFF_SEC=300
 MIN_HEALTHY_UPTIME=60
 
 cd "$REPO_DIR"
-xdl_log "sg-1 supervisor started (PID $$, PYTHON_BIN=${PYTHON_BIN})."
+xdl_log "Flexus ${ROLE} supervisor started (PID $$, PYTHON_BIN=${PYTHON_BIN})."
 
 while [[ "$STOP_REQUESTED" -eq 0 ]]; do
   start_ts="$(date +%s)"
-  xdl_log "Launching python -m xdl.scheduler..."
-
-  "$PYTHON_BIN" -m xdl.scheduler >> "$SCHEDULER_LOG" 2>&1 &
+  "${CMD[@]}" >> "$LOG_FILE" 2>&1 &
   CHILD_PID=$!
   echo "$CHILD_PID" > "$CHILD_PID_FILE"
 
@@ -79,17 +101,16 @@ while [[ "$STOP_REQUESTED" -eq 0 ]]; do
   CHILD_PID=""
 
   if [[ "$STOP_REQUESTED" -ne 0 ]]; then
-    xdl_log "sg-1 supervisor exiting cleanly after stop signal."
+    xdl_log "Flexus ${ROLE} supervisor exiting cleanly."
     break
   fi
 
-  end_ts="$(date +%s)"
-  uptime_sec=$((end_ts - start_ts))
+  uptime_sec=$(( $(date +%s) - start_ts ))
   if [[ "$uptime_sec" -ge "$MIN_HEALTHY_UPTIME" ]]; then
     BACKOFF_SEC=5
   fi
 
-  xdl_log "Scheduler exited with code ${exit_code} after ${uptime_sec}s; restarting in ${BACKOFF_SEC}s..."
+  xdl_log "Flexus ${ROLE} exited (rc=${exit_code}, uptime=${uptime_sec}s); restarting in ${BACKOFF_SEC}s..."
 
   slept=0
   while [[ "$slept" -lt "$BACKOFF_SEC" && "$STOP_REQUESTED" -eq 0 ]]; do

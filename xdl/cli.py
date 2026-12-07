@@ -11,6 +11,7 @@ from typing import Any
 from xdl.box_controller import BoxController
 from xdl.config import AppConfig, load_config
 from xdl.db import QueueStore
+from xdl.drive_uploader import seed_store_from_drive
 from xdl.logging_setup import setup_logging
 from xdl.redact import redact_text
 from xdl.scheduler import Scheduler
@@ -93,6 +94,31 @@ def build_parser() -> argparse.ArgumentParser:
     # flush-heavy
     sub.add_parser("flush-heavy", help="Force flush PENDING_HEAVY tasks to Box now")
 
+    # seed-from-drive
+    seed_parser = sub.add_parser(
+        "seed-from-drive",
+        help="Rebuild completed_tweets and backfill markers from existing Google Drive archive",
+    )
+    seed_parser.add_argument("--user", type=str, default=None, help="Seed only a specific X username")
+    seed_parser.add_argument(
+        "--extra-root",
+        dest="extra_roots",
+        action="append",
+        default=None,
+        help="Additional legacy Drive root folder(s) to scan (e.g. X_Download)",
+    )
+    seed_parser.add_argument("--dry-run", action="store_true", help="Report what would be seeded without modifying DB")
+    seed_parser.add_argument(
+        "--no-mark-backfill",
+        action="store_true",
+        help="Do not automatically mark discovered accounts as backfill_completed=1",
+    )
+    seed_parser.add_argument(
+        "--no-legacy-sync",
+        action="store_true",
+        help="Do not sync seeded files into legacy downloads.sqlite3 / archive.sqlite3",
+    )
+
     # box status|wake|sleep|keepalive
     box_parser = sub.add_parser("box", help="Control and inspect Box by Simular")
     box_sub = box_parser.add_subparsers(dest="box_cmd", required=True)
@@ -126,7 +152,19 @@ def _handle_command(
             "next_incremental_sync_at": store.get_state("next_incremental_sync_at", ""),
             "x_cooldown_until": store.get_state("x_cooldown_until", ""),
         }
-        return 0, {"queue": summary, "state": box_state}
+        node_info = {
+            "node_role": cfg.node_role,
+            "primary_concurrency": cfg.primary_concurrency,
+            "gdrive_upload_profile": cfg.gdrive_upload_profile,
+            "hk_proxy_local_direct": bool(cfg.hk_proxy_local_direct),
+            "hk_proxy_enabled": bool(cfg.hk_proxy_enabled),
+            "enable_web_ui": bool(cfg.enable_web_ui),
+            "web_port": int(cfg.web_port),
+            "box_enabled": bool(cfg.box_enabled),
+            "box_driver": cfg.box_driver,
+            "box_token_configured": bool(cfg.box_token),
+        }
+        return 0, {"node": node_info, "queue": summary, "state": box_state}
 
     if cmd == "account":
         if args.account_cmd == "add":
@@ -166,6 +204,19 @@ def _handle_command(
         if res is None:
             return 0, {"flushed": False, "reason": "no_pending_heavy_or_box_disabled"}
         return (0 if res.get("ok", True) else 2), res
+
+    if cmd == "seed-from-drive":
+        res = seed_store_from_drive(
+            store,
+            cfg,
+            uploader=scheduler._get_uploader(required=False),
+            extra_roots=args.extra_roots,
+            user=args.user,
+            mark_backfill_completed=not bool(args.no_mark_backfill),
+            sync_legacy_ledger=not bool(args.no_legacy_sync),
+            dry_run=bool(args.dry_run),
+        )
+        return 0, res
 
     if cmd == "box":
         if args.box_cmd == "status":

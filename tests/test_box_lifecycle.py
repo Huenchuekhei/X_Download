@@ -869,6 +869,20 @@ class DriverWorkerAndCliTests(unittest.TestCase):
             rc, out = run_cli("status")
             self.assertEqual(rc, 0)
             self.assertEqual(out["queue"]["accounts"], 1)
+            self.assertIn("node", out)
+            self.assertTrue(out["node"]["box_token_configured"])
+            self.assertNotIn("cb_super_secret_box_token_12345", json.dumps(out))
+
+            with mock.patch(
+                "xdl.cli.seed_store_from_drive",
+                return_value={"ok": True, "dry_run": True, "tweets_found": 5, "tweets_seeded": 5},
+            ) as mock_seed:
+                rc, out = run_cli("seed-from-drive", "--extra-root", "X_Download", "--dry-run")
+            self.assertEqual(rc, 0)
+            self.assertTrue(out["dry_run"])
+            self.assertEqual(out["tweets_seeded"], 5)
+            mock_seed.assert_called_once()
+            self.assertEqual(mock_seed.call_args.kwargs["extra_roots"], ["X_Download"])
 
             rc, out = run_cli("box", "wake")
             self.assertEqual(rc, 0)

@@ -311,6 +311,7 @@ class ProxyAndDownloaderTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name)
         self.cfg = AppConfig(
+            node_role="box",
             xdl_home=self.base / "xdl_home",
             temp_dir=self.base / "tmp",
             disk_min_free_mb=1,
@@ -343,8 +344,9 @@ class ProxyAndDownloaderTests(unittest.TestCase):
             "http://u1:p1_secret@183.87.153.212:10808",
         )
 
-        # Disabled proxy for protected account must raise ProxyNotConfiguredError
+        # Disabled proxy for protected account on remote node must raise ProxyNotConfiguredError
         disabled_cfg = AppConfig(
+            node_role="box",
             xdl_home=self.base / "xdl2",
             hk_proxy_enabled=False,
             protected_accounts={"secret_vip"},
@@ -364,6 +366,27 @@ class ProxyAndDownloaderTests(unittest.TestCase):
         }
         clean_env = ProxyRouter.drive_env_without_proxy(dirty_env)
         self.assertEqual(clean_env, {"PATH": "/usr/bin"})
+
+    def test_flexus_local_direct_skips_hairpin_proxy_for_protected_accounts(self) -> None:
+        flexus_cfg = AppConfig(
+            node_role="flexus",
+            xdl_home=self.base / "flexus_home",
+            hk_proxy_enabled=True,
+            hk_proxy_host="183.87.153.212",
+            hk_proxy_port=10808,
+            hk_proxy_user="u1",
+            hk_proxy_pass="p1_secret",
+            protected_accounts={"secret_vip"},
+        )
+        self.assertTrue(flexus_cfg.hk_proxy_local_direct)
+        self.assertEqual(flexus_cfg.primary_concurrency, 1)
+        flexus_router = ProxyRouter(flexus_cfg, self.store)
+        self.assertTrue(flexus_router.is_protected("secret_vip"))
+        self.assertIsNone(flexus_router.resolve_proxy("secret_vip"))
+        self.assertEqual(
+            flexus_router.resolve_proxy("secret_vip", force_proxy=True),
+            "http://u1:p1_secret@183.87.153.212:10808",
+        )
 
     def test_downloader_low_disk_raises_disk_low(self) -> None:
         dl = TweetDownloader(self.cfg)
