@@ -116,11 +116,14 @@ def classify_download_error(text: str, *, used_proxy: bool = False) -> tuple[Err
     if (
         "404" in lower
         or "not found" in lower
+        or "notfounderror" in lower
+        or "could not be found" in lower
         or "user not found" in lower
         or "no status found" in lower
         or "does not exist" in lower
         or "status deleted" in lower
         or "account has been suspended" in lower
+        or "has been suspended" in lower
     ):
         return ErrorType.NOT_FOUND_404, summary, None
 
@@ -131,6 +134,8 @@ def classify_download_error(text: str, *, used_proxy: bool = False) -> tuple[Err
         or "bad authentication data" in lower
         or "invalid or expired token" in lower
         or "login required" in lower
+        or "authenticated cookies needed" in lower
+        or "account temporarily locked" in lower
         or "cookie" in lower and ("expired" in lower or "invalid" in lower)
     ):
         return ErrorType.AUTH_COOKIE_EXPIRED, summary, None
@@ -138,9 +143,11 @@ def classify_download_error(text: str, *, used_proxy: bool = False) -> tuple[Err
     if (
         "403" in lower
         or "protected" in lower
+        or "blocked your account" in lower
         or "unable to view" in lower
         or "blocked from viewing" in lower
         or "not authorized to view" in lower
+        or "unable to retrieve tweets from this timeline" in lower
     ):
         return ErrorType.PROTECTED_ACCOUNT_BLOCKED, summary, None
 
