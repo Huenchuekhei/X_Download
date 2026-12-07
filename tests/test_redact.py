@@ -204,7 +204,32 @@ class ConfigAndLoggingTests(unittest.TestCase):
             )
             cfg = load_config(env_path=env_file, environ={"XDL_LOG_LEVEL": "DEBUG"})
             self.assertEqual(cfg.node_role, "box")
+            self.assertEqual(cfg.gdrive_upload_profile, "fast")
+            self.assertFalse(cfg.hk_proxy_local_direct)
+            self.assertEqual(cfg.primary_concurrency, 2)
             self.assertEqual(cfg.log_level, "DEBUG")
+
+            # Flexus primary defaults: concurrency=1, conservative rclone profile, local_direct=True
+            flex_env = Path(tmp) / "flexus.env"
+            flex_env.write_text(
+                f"XDL_HOME={tmp}/flexus_home\nXDL_NODE_ROLE=flexus\n",
+                encoding="utf-8",
+            )
+            flex_cfg = load_config(env_path=flex_env, environ={})
+            self.assertEqual(flex_cfg.node_role, "flexus")
+            self.assertEqual(flex_cfg.primary_concurrency, 1)
+            self.assertEqual(flex_cfg.sg1_concurrency, 1)
+            self.assertEqual(flex_cfg.gdrive_upload_profile, "conservative")
+            self.assertTrue(flex_cfg.hk_proxy_local_direct)
+            self.assertEqual(flex_cfg.heavy_count_threshold, 20)
+            self.assertEqual(flex_cfg.heavy_size_mb_threshold, 500)
+
+            # XDL_PRIMARY_CONCURRENCY overrides legacy XDL_SG1_CONCURRENCY
+            conc_cfg = load_config(
+                env_path=flex_env,
+                environ={"XDL_SG1_CONCURRENCY": "3", "XDL_PRIMARY_CONCURRENCY": "1"},
+            )
+            self.assertEqual(conc_cfg.primary_concurrency, 1)
             self.assertEqual(cfg.protected_accounts, {"alice", "bob"})
             self.assertEqual(cfg.watch_accounts, ["UserOne", "usertwo"])
             self.assertNotIn("*.evil.com", cfg.hk_proxy_allowed_domains)

@@ -1,4 +1,4 @@
-"""sg-1 scheduler: 6h incremental sync, light worker pool, heavy batching, and Box lifecycle."""
+"""Primary scheduler: 6h incremental sync, light worker pool, heavy batching, and Box lifecycle."""
 
 from __future__ import annotations
 
@@ -138,7 +138,7 @@ def _validate_records(records: list[Any]) -> tuple[str, list[dict[str, Any]], in
 
 
 class Scheduler:
-    """sg-1 orchestration loop: sync, light worker pool, heavy Box batching, and keepalive."""
+    """Primary orchestration loop: sync, light worker pool, heavy Box batching, and keepalive."""
 
     def __init__(
         self,
@@ -552,12 +552,13 @@ class Scheduler:
             primary_url, file_dicts, total_bytes = _validate_records(records)
 
             # Strict order: DB commit + legacy ledger sync BEFORE deleting local temp in finally
+            worker_node = (self.cfg.node_role or "flexus").strip().lower() or "flexus"
             self.store.complete_tweet_task(
                 task_id,
                 drive_primary_url=primary_url,
                 files=file_dicts,
                 total_bytes=total_bytes,
-                completed_by="sg1",
+                completed_by=worker_node,
             )
             uploader.sync_legacy_ledger(username, tweet_id, records)
             return True
@@ -599,7 +600,7 @@ class Scheduler:
             self._cleanup_stage(downloader, stage_dir)
 
     def dispatch_light_tasks(self, *, now: float | None = None) -> int:
-        """Run up to cfg.sg1_concurrency light tweet tasks on sg-1."""
+        """Run up to primary concurrency light tweet tasks locally."""
         now_ts = float(self.time_fn()) if now is None else float(now)
 
         cooldown_raw = self.store.get_state("x_cooldown_until")
@@ -613,10 +614,12 @@ class Scheduler:
         if not self._has_disk_headroom():
             return 0
 
-        limit = max(1, int(self.cfg.sg1_concurrency))
+        conc = self.cfg.primary_concurrency if self.cfg.primary_concurrency is not None else self.cfg.sg1_concurrency
+        limit = max(1, int(conc or 1))
+        worker_node = (self.cfg.node_role or "flexus").strip().lower() or "flexus"
         claimed: list[dict[str, Any]] = []
         for _ in range(limit):
-            task = self.store.claim_next_light_task(worker_node="sg1", include_backfill=False)
+            task = self.store.claim_next_light_task(worker_node=worker_node, include_backfill=False)
             if task is None:
                 break
             claimed.append(task)
@@ -958,14 +961,14 @@ class Scheduler:
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    parser = argparse.ArgumentParser(prog="python -m xdl.scheduler", description="sg-1 distributed scheduler")
+    parser = argparse.ArgumentParser(prog="python -m xdl.scheduler", description="X_Download primary scheduler")
     parser.add_argument("--env", type=str, default=None, help="Optional .env path")
     parser.add_argument("--once", action="store_true", help="Run startup_recover + a single tick and exit")
     parser.add_argument("--poll-interval", type=float, default=15.0, help="Loop sleep interval in seconds")
     args = parser.parse_args(argv)
 
     cfg = load_config(env_path=args.env)
-    setup_logging(cfg, component="sg1-scheduler")
+    setup_logging(cfg, component=f"{cfg.node_role or 'flexus'}-scheduler")
     scheduler = Scheduler(cfg)
     try:
         if args.once:

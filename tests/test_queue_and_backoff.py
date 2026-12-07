@@ -249,6 +249,44 @@ class QueueStoreTests(unittest.TestCase):
         self.assertEqual(summary["total_tasks"], 2)
         self.assertEqual(summary["by_status"][TaskStatus.PENDING_HEAVY.value], 2)
 
+    def test_seed_completed_tweet_strict_validation_and_idempotency(self) -> None:
+        files = [
+            {
+                "filename": "alice_2025-05-01_7001_001.mp4",
+                "file_id": "FID_7001",
+                "web_view_link": "https://drive.google.com/file/d/FID_7001/view",
+                "size_bytes": 4096,
+            }
+        ]
+        inserted = self.store.seed_completed_tweet(
+            tweet_id="7001",
+            username="@Alice",
+            drive_primary_url="https://drive.google.com/file/d/FID_7001/view",
+            files=files,
+            tweet_created_at="2025-05-01",
+        )
+        self.assertTrue(inserted)
+        self.assertTrue(self.store.is_tweet_completed("7001"))
+
+        # Idempotent second insert returns False and enqueue skips completed tweet
+        inserted_again = self.store.seed_completed_tweet(
+            tweet_id="7001",
+            username="alice",
+            drive_primary_url="https://drive.google.com/file/d/FID_7001/view",
+            files=files,
+        )
+        self.assertFalse(inserted_again)
+        self.assertIsNone(self.store.enqueue_tweet_task("alice", "7001"))
+
+        # Rejects missing drive link / file_id
+        with self.assertRaises(DriveUploadError):
+            self.store.seed_completed_tweet(
+                tweet_id="7002",
+                username="alice",
+                drive_primary_url="",
+                files=files,
+            )
+
 
 class ProxyRouterTests(unittest.TestCase):
     def test_routing_protected_vs_public_and_drive_env_strip(self) -> None:
@@ -257,6 +295,7 @@ class ProxyRouterTests(unittest.TestCase):
             try:
                 store.upsert_account("db_protected", protected=True)
                 cfg = AppConfig(
+                    node_role="box",
                     xdl_home=Path(tmp),
                     hk_proxy_enabled=True,
                     hk_proxy_scheme="http",
@@ -278,10 +317,30 @@ class ProxyRouterTests(unittest.TestCase):
                 self.assertEqual(router.resolve_proxy("public_user", force_proxy=True), proxy_url)
                 self.assertIsNone(router.resolve_proxy("env_protected", force_proxy=False))
 
-                # Raises ProxyNotConfiguredError when protected needs proxy and disabled
-                cfg_disabled = AppConfig(xdl_home=Path(tmp), hk_proxy_enabled=False, protected_accounts={"alice"})
+                # Raises ProxyNotConfiguredError when protected needs proxy on remote node and disabled
+                cfg_disabled = AppConfig(
+                    node_role="box",
+                    xdl_home=Path(tmp),
+                    hk_proxy_enabled=False,
+                    protected_accounts={"alice"},
+                )
                 with self.assertRaises(ProxyNotConfiguredError):
                     ProxyRouter(cfg_disabled).resolve_proxy("alice")
+
+                # On Flexus primary, protected accounts go direct locally (no hairpinning)
+                cfg_flexus = AppConfig(
+                    node_role="flexus",
+                    xdl_home=Path(tmp),
+                    hk_proxy_enabled=True,
+                    hk_proxy_host="183.87.153.212",
+                    hk_proxy_port=10808,
+                    hk_proxy_user="u1",
+                    hk_proxy_pass="p@ss",
+                    protected_accounts={"alice"},
+                )
+                flexus_router = ProxyRouter(cfg_flexus, store=store)
+                self.assertTrue(flexus_router.is_protected("alice"))
+                self.assertIsNone(flexus_router.resolve_proxy("alice"))
 
                 cleaned = ProxyRouter.drive_env_without_proxy(
                     {

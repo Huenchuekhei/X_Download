@@ -166,10 +166,10 @@ def _normalize_allowed_domains(items: list[str]) -> list[str]:
 
 @dataclass
 class AppConfig:
-    """Typed runtime configuration shared across sg-1, Box worker, and HK egress proxy."""
+    """Typed runtime configuration shared across Flexus primary, Box worker, and HK egress proxy."""
 
     # 1. Node role & paths
-    node_role: str = "sg1"
+    node_role: str = "flexus"
     xdl_home: Path = field(default_factory=_default_xdl_home)
     temp_dir: Path | None = None
     log_dir: Path | None = None
@@ -188,14 +188,15 @@ class AppConfig:
     rclone_remote: str = "gdrive"
     gdrive_root_dir: str = "X视频归档"
     gdrive_date_source: str = "tweet"
-    gdrive_upload_profile: str = "balanced"
+    gdrive_upload_profile: str | None = None
     gdrive_verify_link_strict: bool = True
     gdrive_client_id: str = ""
     gdrive_client_secret: str = ""
 
-    # 4. sg-1 scheduler & thresholds
+    # 4. Primary scheduler & thresholds (Flexus 2C2G default concurrency=1)
     sync_interval_hours: float = 6.0
-    sg1_concurrency: int = 2
+    primary_concurrency: int | None = None
+    sg1_concurrency: int | None = None
     watch_accounts: list[str] = field(default_factory=list)
     default_media_type: str = "all"
     default_max_duration: int = 0
@@ -238,6 +239,7 @@ class AppConfig:
 
     # 7. HK Flexus proxy
     hk_proxy_enabled: bool = True
+    hk_proxy_local_direct: bool | None = None
     hk_proxy_scheme: str = "http"
     hk_proxy_host: str = "183.87.153.212"
     hk_proxy_port: int = 10808
@@ -259,6 +261,32 @@ class AppConfig:
     alert_webhook_token: str = ""
 
     def __post_init__(self) -> None:
+        self.node_role = (self.node_role or "flexus").strip().lower() or "flexus"
+        default_conc = 1 if self.node_role in {"flexus", "hk-flexus"} else 2
+        if self.primary_concurrency is None and self.sg1_concurrency is None:
+            resolved_conc = default_conc
+        elif self.primary_concurrency is not None:
+            resolved_conc = max(1, int(self.primary_concurrency))
+        else:
+            resolved_conc = max(1, int(self.sg1_concurrency or default_conc))
+        self.primary_concurrency = resolved_conc
+        self.sg1_concurrency = resolved_conc
+
+        if self.hk_proxy_local_direct is None:
+            self.hk_proxy_local_direct = self.node_role in {"flexus", "hk-flexus"}
+        else:
+            self.hk_proxy_local_direct = bool(self.hk_proxy_local_direct)
+
+        if self.gdrive_upload_profile is None or not str(self.gdrive_upload_profile).strip():
+            if self.node_role in {"flexus", "hk-flexus"}:
+                self.gdrive_upload_profile = "conservative"
+            elif self.node_role == "box":
+                self.gdrive_upload_profile = "fast"
+            else:
+                self.gdrive_upload_profile = "balanced"
+        else:
+            self.gdrive_upload_profile = str(self.gdrive_upload_profile).strip().lower()
+
         self.xdl_home = Path(self.xdl_home).expanduser()
         self.temp_dir = Path(self.temp_dir).expanduser() if self.temp_dir else (self.xdl_home / "tmp")
         self.log_dir = Path(self.log_dir).expanduser() if self.log_dir else (self.xdl_home / "logs")
@@ -329,8 +357,23 @@ def load_config(
     db_raw = get("XDL_QUEUE_DB_PATH").strip()
     rclone_cfg_raw = get("RCLONE_CONFIG_PATH").strip()
 
+    node_role = (get("XDL_NODE_ROLE", "flexus").strip() or "flexus").lower()
+    is_flexus_primary = node_role in {"flexus", "hk-flexus"}
+    default_conc = 1 if is_flexus_primary else 2
+    raw_primary_conc = get("XDL_PRIMARY_CONCURRENCY").strip()
+    raw_sg1_conc = get("XDL_SG1_CONCURRENCY").strip()
+    if raw_primary_conc:
+        resolved_conc = max(1, _parse_int(raw_primary_conc, default_conc))
+    elif raw_sg1_conc:
+        resolved_conc = max(1, _parse_int(raw_sg1_conc, default_conc))
+    else:
+        resolved_conc = default_conc
+
+    default_upload_profile = "conservative" if is_flexus_primary else ("fast" if node_role == "box" else "balanced")
+    upload_profile = (get("GDRIVE_UPLOAD_PROFILE").strip() or default_upload_profile).lower()
+
     cfg = AppConfig(
-        node_role=get("XDL_NODE_ROLE", "sg1").strip() or "sg1",
+        node_role=node_role,
         xdl_home=xdl_home,
         temp_dir=Path(temp_raw).expanduser() if temp_raw else (xdl_home / "tmp"),
         log_dir=Path(log_raw).expanduser() if log_raw else (xdl_home / "logs"),
@@ -345,12 +388,13 @@ def load_config(
         rclone_remote=get("RCLONE_REMOTE", "gdrive").strip() or "gdrive",
         gdrive_root_dir=get("GDRIVE_ROOT_DIR", "X视频归档").strip() or "X视频归档",
         gdrive_date_source=get("GDRIVE_DATE_SOURCE", "tweet").strip() or "tweet",
-        gdrive_upload_profile=get("GDRIVE_UPLOAD_PROFILE", "balanced").strip() or "balanced",
+        gdrive_upload_profile=upload_profile,
         gdrive_verify_link_strict=_parse_bool(env.get("GDRIVE_VERIFY_LINK_STRICT"), True),
         gdrive_client_id=get("GDRIVE_CLIENT_ID").strip(),
         gdrive_client_secret=get("GDRIVE_CLIENT_SECRET").strip(),
         sync_interval_hours=_parse_float(env.get("XDL_SYNC_INTERVAL_HOURS"), 6.0),
-        sg1_concurrency=max(1, _parse_int(env.get("XDL_SG1_CONCURRENCY"), 2)),
+        primary_concurrency=resolved_conc,
+        sg1_concurrency=resolved_conc,
         watch_accounts=_normalize_accounts(_parse_csv_list(env.get("XDL_WATCH_ACCOUNTS"))),
         default_media_type=get("XDL_DEFAULT_MEDIA_TYPE", "all").strip() or "all",
         default_max_duration=max(0, _parse_int(env.get("XDL_DEFAULT_MAX_DURATION"), 0)),
@@ -387,6 +431,7 @@ def load_config(
         box_keepalive_hold_sec=max(1, _parse_int(env.get("BOX_KEEPALIVE_HOLD_SEC"), 30)),
         box_worker_concurrency=max(1, _parse_int(env.get("BOX_WORKER_CONCURRENCY"), 4)),
         hk_proxy_enabled=_parse_bool(env.get("HK_PROXY_ENABLED"), True),
+        hk_proxy_local_direct=_parse_bool(env.get("HK_PROXY_LOCAL_DIRECT"), is_flexus_primary),
         hk_proxy_scheme=(get("HK_PROXY_SCHEME", "http").strip() or "http").lower(),
         hk_proxy_host=get("HK_PROXY_HOST", "183.87.153.212").strip(),
         hk_proxy_port=_parse_int(env.get("HK_PROXY_PORT"), 10808),

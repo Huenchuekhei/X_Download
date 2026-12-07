@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared deployment helpers for X_Download nodes (sg-1, Box, HK Flexus).
+# Shared deployment helpers for X_Download nodes (HK Flexus primary, Box worker).
 # Safe to source multiple times. Never echoes secret values.
 
 if [[ -z "${_XDL_COMMON_SH_LOADED:-}" ]]; then
@@ -106,8 +106,8 @@ if [[ -z "${_XDL_COMMON_SH_LOADED:-}" ]]; then
   }
 
   xdl_init_paths() {
-    XDL_HOME="${XDL_HOME:-${REPO_DIR}/.xdl}"
-    XDL_TEMP_DIR="${XDL_TEMP_DIR:-/tmp/xdl}"
+    XDL_HOME="${XDL_HOME:-${REPO_DIR}/data}"
+    XDL_TEMP_DIR="${XDL_TEMP_DIR:-${XDL_HOME}/tmp}"
     XDL_LOG_DIR="${XDL_LOG_DIR:-${XDL_HOME}/logs}"
     XDL_RUN_DIR="${XDL_RUN_DIR:-${XDL_HOME}/run}"
     export XDL_HOME XDL_TEMP_DIR XDL_LOG_DIR XDL_RUN_DIR

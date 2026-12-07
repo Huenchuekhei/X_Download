@@ -683,6 +683,84 @@ class QueueStore:
                 if last_tweet_id is not None:
                     self.update_account_sync_marker(task["username"], last_tweet_id=last_tweet_id, last_synced_at=now)
 
+    def seed_completed_tweet(
+        self,
+        *,
+        tweet_id: str,
+        username: str,
+        drive_primary_url: str,
+        files: list[dict[str, Any]],
+        tweet_url: str = "",
+        tweet_created_at: str = "",
+        total_bytes: int = 0,
+        completed_by: str = "drive_seed",
+    ) -> bool:
+        """Seed a verified completed tweet from Google Drive without an existing task row.
+
+        Returns True if newly inserted, False if already present in completed_tweets.
+        """
+        tid = str(tweet_id or "").strip()
+        if not tid:
+            raise ValueError("tweet_id must not be empty")
+        norm_user = _norm_username(username)
+        if not norm_user:
+            raise ValueError("username must not be empty")
+        primary = drive_primary_url.strip() if isinstance(drive_primary_url, str) else ""
+        if not primary:
+            raise DriveUploadError(
+                ErrorType.DRIVE_LINK_VERIFY_FAILED,
+                "drive_primary_url must be non-empty when seeding completed_tweets",
+            )
+        if not isinstance(files, list) or not files:
+            raise DriveUploadError(
+                ErrorType.DRIVE_LINK_VERIFY_FAILED,
+                "files must be a non-empty list with verified file_id and web_view_link",
+            )
+        for idx, file_entry in enumerate(files):
+            if not isinstance(file_entry, dict):
+                raise DriveUploadError(
+                    ErrorType.DRIVE_LINK_VERIFY_FAILED,
+                    f"files[{idx}] must be a dict containing file_id and web_view_link",
+                )
+            fid = str(file_entry.get("file_id", "") or "").strip()
+            link = str(file_entry.get("web_view_link", "") or "").strip()
+            if not fid or not link:
+                raise DriveUploadError(
+                    ErrorType.DRIVE_LINK_VERIFY_FAILED,
+                    f"files[{idx}] missing non-empty file_id or web_view_link",
+                )
+
+        computed_bytes = int(total_bytes or 0)
+        if computed_bytes <= 0:
+            computed_bytes = sum(int(f.get("size_bytes", 0) or 0) for f in files)
+        resolved_url = (tweet_url or "").strip() or f"https://x.com/{norm_user}/status/{tid}"
+        now = _utc_now_iso()
+
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO completed_tweets (
+                        tweet_id, username, tweet_url, tweet_created_at,
+                        drive_primary_url, files_json, file_count, total_bytes,
+                        completed_by, completed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        tid,
+                        norm_user,
+                        resolved_url,
+                        (tweet_created_at or "").strip(),
+                        primary,
+                        json.dumps(files, ensure_ascii=False),
+                        len(files),
+                        computed_bytes,
+                        completed_by,
+                        now,
+                    ),
+                )
+                return cur.rowcount > 0
+
     def fail_task(
         self,
         task_id: int,

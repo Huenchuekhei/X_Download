@@ -60,15 +60,14 @@ class ProxyRouter:
         return f"{scheme}://{creds}{host}:{port}"
 
     def resolve_proxy(self, username: str, *, force_proxy: bool | None = None) -> str | None:
-        if force_proxy is True:
-            needs_proxy = True
-        elif force_proxy is False:
-            needs_proxy = False
-        else:
-            needs_proxy = self.is_protected(username)
-
-        if not needs_proxy:
+        if force_proxy is False:
             return None
+        if force_proxy is None:
+            if not self.is_protected(username):
+                return None
+            # Flexus itself is the clean HK egress IP; go direct locally to avoid hairpinning.
+            if self.cfg.hk_proxy_local_direct:
+                return None
 
         proxy_url = self.build_hk_proxy_url()
         if not proxy_url:
