@@ -1609,6 +1609,46 @@ body[data-view="logs"] .roundbar { display: none !important; }
 .dm-val { color: var(--p-ink); font-weight: 600; }
 .dm-val.is-low { color: var(--bad-ink); }
 
+/* Worker Nodes Status Strip */
+.worker-nodes-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-4);
+  padding: var(--s-2) var(--s-4);
+  background: var(--p-surface-2);
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.wn-nodes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-4);
+  flex: 1 1 420px;
+  min-width: 0;
+}
+.wn-node {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  color: var(--p-ink);
+}
+.wn-name { font-weight: 600; color: var(--p-ink); }
+.wn-badge { height: 20px; padding: 0 7px; font-size: 11px; }
+.wn-hb { color: var(--p-muted); font-size: 11px; }
+.wn-counts { color: var(--p-muted); font-size: 11px; }
+.wn-counts strong { color: var(--p-ink); font-weight: 600; }
+.wn-actions { display: flex; align-items: center; gap: var(--s-2); flex: none; }
+.wn-actions .btn.is-paused {
+  border-color: color-mix(in oklab, var(--warn) 45%, transparent);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+
 .disk-pause-banner {
   display: flex;
   align-items: center;
@@ -2255,6 +2295,11 @@ body[data-view="logs"] .roundbar { display: none !important; }
   .f-ops { grid-area: ops; gap: var(--s-2); }
   .cloud-sync-bar { padding: var(--s-3); gap: var(--s-2); }
   .disk-metrics-strip { padding: var(--s-2) var(--s-3); gap: var(--s-1) var(--s-3); }
+  .worker-nodes-strip { padding: var(--s-2) var(--s-3); gap: var(--s-2); }
+  .wn-nodes { flex: 1 1 100%; gap: var(--s-2); }
+  .wn-node { width: 100%; }
+  .wn-actions { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-2); }
+  .wn-actions > .btn { width: 100%; min-width: 0; }
   .disk-pause-banner { padding: var(--s-3); gap: var(--s-2); }
   .dpb-main { flex: 1 1 100%; width: 100%; }
   .dpb-meta { margin-left: 0; }

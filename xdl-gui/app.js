@@ -140,6 +140,7 @@ const state = {
   roundSummary: null,
   settings: { ...DEFAULTS },
   env: {},
+  workerNodes: null,
   sortKey: null,
   sortDir: 1,
   view: "accounts", // accounts | logs | failed
@@ -409,6 +410,7 @@ function applyServerState(data) {
   state.roundSummary = data.roundSummary || null;
   state.elapsedBase = Number(data.elapsedMs) || 0;
   state.env = data.env || {};
+  state.workerNodes = data.workerNodes || null;
 
   document.body.classList.toggle("is-cloud", Boolean(state.env.cloudMode));
   const authEnabled = Boolean(state.env.auth && state.env.auth.enabled);
@@ -432,6 +434,7 @@ function applyServerState(data) {
   render();
   renderEnvChips();
   renderDiskBackpressureUI();
+  renderWorkerNodesUI();
   renderCloudSyncUI();
   renderTrafficRing(state.env.traffic);
   renderSidebarStorage();
@@ -2431,6 +2434,98 @@ function renderDiskBackpressureUI() {
   }
 }
 
+function formatRelativeHeartbeat(raw) {
+  if (raw === null || raw === undefined || raw === "") return "—";
+  let ms = NaN;
+  const text = String(raw).trim();
+  if (!text) return "—";
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    const num = Number(text);
+    ms = num > 1e12 ? num : num * 1000;
+  } else {
+    ms = Date.parse(text);
+  }
+  if (!Number.isFinite(ms) || ms <= 0) return "—";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 10) return "刚刚";
+  if (diffSec < 60) return `${diffSec}秒前`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`;
+  return `${Math.floor(diffSec / 86400)}天前`;
+}
+
+function renderWorkerNodesUI() {
+  const wn = state.workerNodes || {};
+  const nodes = wn.nodes || {};
+  const flex = nodes.flexus || {};
+  const alt = nodes.altare || {};
+  const altEnabled = Boolean(wn.altareEnabled ?? alt.enabled);
+  const altPaused = Boolean(wn.altarePaused ?? alt.dispatchPaused);
+
+  const flexOnline = flex.online !== false;
+  if ($("node-flexus-dot")) {
+    $("node-flexus-dot").className = flexOnline ? "dot dot-ok" : "dot dot-bad";
+  }
+  if ($("node-flexus-status")) {
+    $("node-flexus-status").textContent = flexOnline ? "在线" : "离线";
+    $("node-flexus-status").className = flexOnline ? "tag tag-ok wn-badge" : "tag tag-bad wn-badge";
+  }
+  if ($("node-flexus-hb")) {
+    $("node-flexus-hb").textContent = `心跳 ${formatRelativeHeartbeat(flex.lastHeartbeatAt)}`;
+  }
+  const flexCounts = flex.counts || {};
+  if ($("node-flexus-pending")) $("node-flexus-pending").textContent = String(Number(flexCounts.pending || 0));
+  if ($("node-flexus-running")) $("node-flexus-running").textContent = String(Number(flexCounts.running || 0));
+  if ($("node-flexus-completed")) $("node-flexus-completed").textContent = String(Number(flexCounts.completed || 0));
+  if ($("node-flexus-failed")) $("node-flexus-failed").textContent = String(Number(flexCounts.failed || 0));
+
+  const altOnline = Boolean(altEnabled && alt.online);
+  if ($("node-altare-dot")) {
+    let dotCls = "dot";
+    if (altEnabled) {
+      if (!altOnline) dotCls = "dot dot-bad";
+      else if (altPaused) dotCls = "dot dot-warn";
+      else dotCls = "dot dot-ok";
+    }
+    $("node-altare-dot").className = dotCls;
+  }
+  if ($("node-altare-status")) {
+    const badge = $("node-altare-status");
+    if (!altEnabled) {
+      badge.textContent = "未启用";
+      badge.className = "tag wn-badge";
+    } else if (!altOnline) {
+      badge.textContent = "离线";
+      badge.className = "tag tag-bad wn-badge";
+    } else if (altPaused) {
+      badge.textContent = "已暂停派单";
+      badge.className = "tag tag-warn wn-badge";
+    } else {
+      badge.textContent = "在线";
+      badge.className = "tag tag-ok wn-badge";
+    }
+    badge.title = alt.lastError ? `最近错误: ${alt.lastError}` : "";
+  }
+  if ($("node-altare-hb")) {
+    $("node-altare-hb").textContent = `心跳 ${formatRelativeHeartbeat(alt.lastHeartbeatAt)}`;
+  }
+  const altCounts = alt.counts || {};
+  if ($("node-altare-pending")) $("node-altare-pending").textContent = String(Number(altCounts.pending || 0));
+  if ($("node-altare-running")) $("node-altare-running").textContent = String(Number(altCounts.running || 0));
+  if ($("node-altare-completed")) $("node-altare-completed").textContent = String(Number(altCounts.completed || 0));
+  if ($("node-altare-failed")) $("node-altare-failed").textContent = String(Number(altCounts.failed || 0));
+
+  const pauseBtn = $("btn-altare-pause-toggle");
+  if (pauseBtn) {
+    pauseBtn.disabled = !altEnabled || pauseBtn.dataset.busy === "1";
+    pauseBtn.textContent = altPaused ? "恢复 Altare 派单" : "暂停 Altare 派单";
+    pauseBtn.classList.toggle("is-paused", altPaused);
+    pauseBtn.title = altEnabled
+      ? (altPaused ? "恢复向 Altare 派发新任务（不影响运行中 batch）" : "暂停向 Altare 派发新任务（不影响运行中 batch）")
+      : "Altare 节点未启用（不影响运行中 batch）";
+  }
+}
+
 function renderCloudSyncUI() {
   const cs = state.env?.cloudSync || {};
   const prog = cs.progress || {};
@@ -3484,6 +3579,61 @@ function bindEvents() {
       toast(error.message || "空间仍低于安全阈值，已触发云盘同步", "warn");
       await refreshFromServer();
       startPolling();
+    }
+  });
+  $("btn-altare-pause-toggle")?.addEventListener("click", async () => {
+    const btn = $("btn-altare-pause-toggle");
+    if (!btn || btn.disabled) return;
+    const currentlyPaused = Boolean(
+      state.workerNodes?.altarePaused ?? state.workerNodes?.nodes?.altare?.dispatchPaused
+    );
+    const nextPaused = !currentlyPaused;
+    btn.dataset.busy = "1";
+    btn.disabled = true;
+    try {
+      const res = await postState("/api/nodes/altare/pause", { paused: nextPaused });
+      if (res) {
+        if (!res.state) {
+          state.workerNodes = res;
+          renderWorkerNodesUI();
+        }
+        toast(
+          nextPaused
+            ? "已暂停 Altare 新任务派单（不影响运行中 batch）"
+            : "已恢复 Altare 任务派单",
+          nextPaused ? "warn" : "ok"
+        );
+      }
+    } finally {
+      delete btn.dataset.busy;
+      renderWorkerNodesUI();
+    }
+  });
+  $("btn-nodes-ping")?.addEventListener("click", async () => {
+    const btn = $("btn-nodes-ping");
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    const prevLabel = btn.textContent;
+    btn.textContent = "检测中…";
+    try {
+      const res = await api("/api/nodes?ping=1");
+      if (res) {
+        state.workerNodes = res;
+        renderWorkerNodesUI();
+        if (!res.altareEnabled) {
+          toast("Altare 节点未启用", "info");
+        } else if (res.nodes?.altare?.online) {
+          toast("Altare 节点在线", "ok");
+        } else {
+          const err = res.nodes?.altare?.lastError;
+          toast(err ? `Altare 节点离线: ${err}` : "Altare 节点离线", "warn");
+        }
+      }
+    } catch (error) {
+      toast(error.message || "检测节点状态失败", "bad");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevLabel;
     }
   });
   $("btn-retry-all").addEventListener("click", () => {
