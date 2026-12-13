@@ -8,6 +8,7 @@ import collections
 import concurrent.futures
 import configparser
 import ctypes
+import errno
 import getpass
 import inspect
 import json
@@ -18,6 +19,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -85,6 +87,14 @@ RCLONE_DRIVE_CHUNK_SIZE = CLOUD_SYNC_PROFILES["balanced"]["drive_chunk_size"]
 CLOUD_BATCH_BYTES_THRESHOLD = 128 * 1024 * 1024
 CLOUD_BATCH_FILES_THRESHOLD = 30
 CLOUD_FREE_SPACE_FLOOR_BYTES = 2 * 1024 * 1024 * 1024
+DISK_RESERVE_MIN_GB = 3.0
+DISK_RESERVE_MIN_PERCENT = 10
+DISK_RESUME_HYSTERESIS_BYTES = 256 * 1024 * 1024
+DISK_MONITOR_INTERVAL_SEC = 2.0
+STAGE_FILE_MIN_AGE_SEC = 5.0
+STAGE_SYNC_BYTES_THRESHOLD = 512 * 1024 * 1024
+STAGE_SYNC_FILES_THRESHOLD = 40
+STAGE_SYNC_WARNING_HEADROOM_BYTES = 2 * 1024 * 1024 * 1024
 CLOUD_SYNC_FAILURES_MAX = 500
 DRIVE_NAME_QUERY_BATCH = 20
 _CACHED_SYSTEM_RAM_MB: int | None = None
@@ -334,7 +344,104 @@ REASON_LABELS = {
     "network": "网络中断",
     "forbidden": "权限受限",
     "notfound": "文件已删除",
+    "disk_full": "磁盘空间不足",
+    "account_suspended": "账号已停用",
+    "account_not_found": "账号不存在或不可见",
+    "config_error": "本地配置错误",
 }
+NON_RETRYABLE_REASONS = frozenset({"notfound", "account_suspended", "account_not_found"})
+
+_DISK_FULL_RE = re.compile(
+    r"(?:"
+    r"\berrno\s*28\b|"
+    r"\benospc\b|"
+    r"no\s+space\s+left(?:\s+on\s+device)?|"
+    r"database\s+or\s+disk\s+is\s+full|"
+    r"disk\s+(?:is\s+)?full|"
+    r"not\s+enough\s+(?:disk\s+)?space|"
+    r"out\s+of\s+disk\s+space|"
+    r"磁盘空间不足|"
+    r"设备空间不足"
+    r")",
+    re.IGNORECASE,
+)
+_CONFIG_ERROR_RE = re.compile(
+    r"(?:"
+    r"cookie\s*文件不存在|"
+    r"不支持的浏览器\s*cookie|"
+    r"cookies?(?:\.txt)?\s*(?:not\s+found|missing|does\s+not\s+exist)|"
+    r"unable\s+to\s+open\s+cookie|"
+    r"permission\s+denied|"
+    r"operation\s+not\s+permitted|"
+    r"read-only\s+file\s+system"
+    r")",
+    re.IGNORECASE,
+)
+_SUSPENDED_RE = re.compile(
+    r"user\s+is\s+suspended|account\s+(?:is\s+|has\s+been\s+)?suspended|suspended\s+account",
+    re.IGNORECASE,
+)
+_ACCOUNT_NOT_FOUND_RE = re.compile(
+    r"requested\s+user\s+could\s+not\s+be\s+found|user\s+(?:not\s+found|does\s+not\s+exist)|account\s+does\s+not\s+exist",
+    re.IGNORECASE,
+)
+
+
+def is_disk_full_error(exc_or_text: BaseException | str | None) -> bool:
+    """Return True when an exception or log/error message indicates local disk exhaustion (ENOSPC / SQLite full)."""
+    if exc_or_text is None:
+        return False
+    if isinstance(exc_or_text, OSError):
+        err_no = getattr(exc_or_text, "errno", None)
+        edquot = getattr(errno, "EDQUOT", 122)
+        if err_no in {errno.ENOSPC, 28, edquot}:
+            return True
+    text = str(exc_or_text)
+    if "storagequotaexceeded" in text.lower() or "insufficient storage" in text.lower():
+        return False
+    return bool(_DISK_FULL_RE.search(text))
+
+
+def is_config_error_text(text: str | None) -> bool:
+    """Return True when text describes a local configuration/cookie/filesystem permission error."""
+    if not text:
+        return False
+    return bool(_CONFIG_ERROR_RE.search(str(text)))
+
+
+def is_failure_retryable(failure: dict, max_retries: int) -> bool:
+    """Return True when a failure record can be retried."""
+    if failure.get("status") != "failed":
+        return False
+    reason = str(failure.get("reason") or "")
+    if reason in NON_RETRYABLE_REASONS:
+        return False
+    if reason == "disk_full":
+        return True
+    return int(failure.get("tries", 1)) < max(1, int(max_retries or 3))
+
+
+def compute_disk_thresholds(total_bytes: int, settings: dict | None = None) -> tuple[int, int]:
+    """Return (reserve_bytes, resume_bytes) enforcing at least max(3 GiB, 10% total disk)."""
+    cfg = settings or {}
+    try:
+        reserve_gb = max(DISK_RESERVE_MIN_GB, float(cfg.get("diskReserveGb") or DISK_RESERVE_MIN_GB))
+    except (TypeError, ValueError):
+        reserve_gb = DISK_RESERVE_MIN_GB
+    try:
+        reserve_pct = max(DISK_RESERVE_MIN_PERCENT, int(cfg.get("diskReservePercent") or DISK_RESERVE_MIN_PERCENT))
+    except (TypeError, ValueError):
+        reserve_pct = DISK_RESERVE_MIN_PERCENT
+    total = max(0, int(total_bytes or 0))
+    min_gb_bytes = int(reserve_gb * (1024 ** 3))
+    pct_bytes = int(total * (reserve_pct / 100.0)) if total > 0 else 0
+    reserve_bytes = max(min_gb_bytes, pct_bytes)
+    if total > reserve_bytes:
+        hysteresis = min(DISK_RESUME_HYSTERESIS_BYTES, max(0, (total - reserve_bytes) // 8))
+    else:
+        hysteresis = DISK_RESUME_HYSTERESIS_BYTES
+    resume_bytes = reserve_bytes + hysteresis
+    return reserve_bytes, resume_bytes
 SHORTCUT_DURATION_OPTIONS = [
     "不限时长",
     "≤ 1 分钟",
@@ -485,7 +592,9 @@ def human_size(num_bytes: int) -> str:
         return "—"
     if num_bytes < 1024 * 1024:
         return f"{num_bytes / 1024:.0f} KB"
-    return f"{num_bytes / (1024 * 1024):.1f} MB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
 
 
 def effective_max_duration(settings: dict) -> int:
@@ -583,18 +692,32 @@ def recent_files(directory: Path, limit: int = 6, user: str | None = None, flat:
 
 
 def classify_reason(lines: list[str]) -> tuple[str, str]:
-    text = "\n".join(lines).lower()
+    text = "\n".join(lines)
+    low = text.lower()
     error_lines = [
         line for line in lines
-        if ("error" in line.lower() or "failed" in line.lower())
+        if (
+            "error" in line.lower()
+            or "failed" in line.lower()
+            or is_disk_full_error(line)
+            or is_config_error_text(line)
+        )
         and "Failed to download" not in line
     ]
     note = clean_line(error_lines[-1])[:260] if error_lines else ""
-    if re.search(r"\b(?:404|410)\b|not\s*found|notfound|gone|deleted", text):
+    if is_disk_full_error(text):
+        return "disk_full", note
+    if is_config_error_text(text):
+        return "config_error", note
+    if _SUSPENDED_RE.search(text):
+        return "account_suspended", note
+    if _ACCOUNT_NOT_FOUND_RE.search(text):
+        return "account_not_found", note
+    if re.search(r"\b(?:404|410)\b|not\s*found|notfound|gone|deleted", low):
         return "notfound", note
-    if re.search(r"\b(?:401|403)\b|forbidden|unauthorized|age[-\s]?restricted|private|protected", text):
+    if re.search(r"\b(?:401|403)\b|forbidden|unauthorized|age[-\s]?restricted|private|protected", low):
         return "forbidden", note
-    if re.search(r"timed?\s*out|timeout|read timeout|connect timeout", text):
+    if re.search(r"timed?\s*out|timeout|read timeout|connect timeout", low):
         return "timeout", note
     return "network", note
 
@@ -1011,6 +1134,18 @@ class AppState:
         self.thumb_backfill_lock = threading.Lock()
         self.thumb_backfilling = False
         self._shortcut_inspect_cache: dict[str, tuple[float, dict]] = {}
+        self.disk_paused: bool = False
+        self.disk_pause_reason: str = ""
+        self.disk_pause_at: str | None = None
+        self._disk_resume_was_running: bool = False
+        self._last_disk_check_mono: float = 0.0
+        self._last_disk_sync_trigger_mono: float = 0.0
+        self._last_stage_sync_mono: float = 0.0
+        self._stage_sync_dispatch_active: bool = False
+        self._state_save_error: str | None = None
+        self._last_save_err_log_mono: float = 0.0
+        self._storage_usage_cache: tuple[float, dict] = (0.0, {})
+        self.db_health: dict = {"ok": True, "checkedAt": "", "databases": {}}
         self.load()
         self.add_log("info", "XDL Web 工作台已就绪，支持 CLI 命令、实时日志与视频时长过滤")
         if start_background:
@@ -1046,6 +1181,8 @@ class AppState:
             "cloudSyncDeleteLocal": True,
             "cloudSyncTarget": "gdrive:X_Download",
             "cloudSyncProfile": "balanced",
+            "diskReserveGb": DISK_RESERVE_MIN_GB,
+            "diskReservePercent": DISK_RESERVE_MIN_PERCENT,
             "trafficQuotaGb": 1024.0,
             "trafficDirection": "outbound",
             "trafficResetDay": 1,
@@ -1077,6 +1214,18 @@ class AppState:
         s["cloudSyncTarget"] = sanitize_cloud_target(s.get("cloudSyncTarget"))
         prof = str(s.get("cloudSyncProfile") or "balanced").strip().lower()
         s["cloudSyncProfile"] = prof if prof in CLOUD_SYNC_PROFILES else "balanced"
+        try:
+            dr_gb = float(s.get("diskReserveGb") if s.get("diskReserveGb") is not None else DISK_RESERVE_MIN_GB)
+            if dr_gb != dr_gb:
+                dr_gb = DISK_RESERVE_MIN_GB
+        except (TypeError, ValueError):
+            dr_gb = DISK_RESERVE_MIN_GB
+        s["diskReserveGb"] = round(max(DISK_RESERVE_MIN_GB, min(500.0, dr_gb)), 1)
+        try:
+            dr_pct = int(s.get("diskReservePercent") if s.get("diskReservePercent") is not None else DISK_RESERVE_MIN_PERCENT)
+        except (TypeError, ValueError):
+            dr_pct = DISK_RESERVE_MIN_PERCENT
+        s["diskReservePercent"] = max(DISK_RESERVE_MIN_PERCENT, min(50, dr_pct))
         try:
             q_gb = float(s.get("trafficQuotaGb") if s.get("trafficQuotaGb") is not None else 1024.0)
             if q_gb != q_gb:
@@ -1121,12 +1270,22 @@ class AppState:
         }
 
     def load(self) -> None:
-        if not self.state_file.exists():
-            return
-        try:
-            data = json.loads(self.state_file.read_text(encoding="utf-8"))
-        except Exception:
-            return
+        raw_text: str | None = None
+        if self.state_file.exists():
+            try:
+                raw_text = self.state_file.read_text(encoding="utf-8")
+                data = json.loads(raw_text)
+            except Exception:
+                data = None
+        else:
+            data = None
+        if not isinstance(data, dict):
+            bak_file = self.state_file.with_suffix(".json.bak")
+            if bak_file.exists():
+                try:
+                    data = json.loads(bak_file.read_text(encoding="utf-8"))
+                except Exception:
+                    data = None
         if not isinstance(data, dict):
             return
         self.settings.update(data.get("settings") or {})
@@ -1197,6 +1356,110 @@ class AppState:
         for failure in self.failures:
             if failure.get("status") == "queued":
                 failure["status"] = "failed"
+        self.disk_paused = bool(data.get("diskPaused", False))
+        self.disk_pause_reason = str(data.get("diskPauseReason") or "")
+        self.disk_pause_at = data.get("diskPauseAt")
+        self._disk_resume_was_running = bool(data.get("diskResumeWasRunning", False))
+        migrated = self._migrate_loaded_state_locked()
+        if migrated:
+            info = self._get_disk_usage_info()
+            if not info.get("lowSpace") and raw_text is not None:
+                try:
+                    bak_path = self.state_file.with_suffix(".json.bak")
+                    bak_path.write_text(raw_text, encoding="utf-8")
+                except OSError:
+                    pass
+            self.save()
+
+    def _sync_round_summary_locked(self) -> None:
+        if not isinstance(self.round_summary, dict):
+            return
+        pending = [
+            f for f in self.failures
+            if f.get("status") in {"failed", "queued"}
+        ]
+        retryable = [
+            f for f in pending
+            if is_failure_retryable(f, self.settings.get("maxRetries", 3))
+        ]
+        self.round_summary["failedFiles"] = len(pending)
+        self.round_summary["retryable"] = len(retryable)
+
+    def _migrate_loaded_state_locked(self) -> dict[str, int]:
+        """Safely migrate legacy failure classifications and backfill missing disk_full records."""
+        counts = {
+            "disk_full": 0,
+            "config_error": 0,
+            "account_suspended": 0,
+            "account_not_found": 0,
+            "backfilled_disk_full": 0,
+        }
+        changed = False
+        for failure in self.failures:
+            reason = str(failure.get("reason") or "")
+            note = str(failure.get("note") or "")
+            if reason == "forbidden" and is_disk_full_error(note):
+                failure["reason"] = "disk_full"
+                if int(failure.get("tries") or 0) != 0:
+                    failure["tries"] = 0
+                counts["disk_full"] += 1
+                changed = True
+            elif reason == "forbidden" and is_config_error_text(note):
+                failure["reason"] = "config_error"
+                counts["config_error"] += 1
+                changed = True
+            elif reason == "notfound":
+                if _SUSPENDED_RE.search(note):
+                    failure["reason"] = "account_suspended"
+                    counts["account_suspended"] += 1
+                    changed = True
+                elif _ACCOUNT_NOT_FOUND_RE.search(note):
+                    failure["reason"] = "account_not_found"
+                    counts["account_not_found"] += 1
+                    changed = True
+
+        for item in self.queue:
+            item_err = str(item.get("error") or "")
+            if item.get("status") == "failed" and is_disk_full_error(item_err):
+                has_disk_failure = any(
+                    f.get("ownerId") == item.get("id")
+                    and f.get("status") != "done"
+                    and f.get("reason") == "disk_full"
+                    for f in self.failures
+                )
+                if not has_disk_failure:
+                    self._add_failure_locked(
+                        item,
+                        {
+                            "name": f"@{item.get('user', '')} 账号级失败",
+                            "reason": "disk_full",
+                            "note": _redact_log_text(item_err),
+                            "tweetId": None,
+                            "size": "—",
+                        },
+                    )
+                    counts["backfilled_disk_full"] += 1
+                    changed = True
+                if not item.get("resumeFullScan"):
+                    item["resumeFullScan"] = True
+                    changed = True
+            new_fc = len(self._pending_for(item.get("id")))
+            if item.get("failedCount") != new_fc:
+                item["failedCount"] = new_fc
+                changed = True
+
+        if changed:
+            self._sync_round_summary_locked()
+            self.add_log(
+                "info",
+                "状态迁移完成："
+                f"disk_full={counts['disk_full']} (+补录 {counts['backfilled_disk_full']}), "
+                f"account_suspended={counts['account_suspended']}, "
+                f"account_not_found={counts['account_not_found']}, "
+                f"config_error={counts['config_error']}",
+            )
+            return counts
+        return {}
 
     def touch_activity(self) -> None:
         self.last_activity = time.monotonic()
@@ -1204,6 +1467,8 @@ class AppState:
     def _is_work_active(self) -> bool:
         with self.lock:
             if self.cloud_syncing:
+                return True
+            if self.disk_paused and self._disk_resume_was_running:
                 return True
             if any(proc.poll() is None for proc in self.processes.values()):
                 return True
@@ -1279,19 +1544,29 @@ class AppState:
                     if not key.startswith("_")
                 })
             failures = [dict(failure) for failure in self.failures]
+            pending_failures = sum(1 for f in self.failures if f.get("status") in {"failed", "queued"})
+            recovered_failures = sum(1 for f in self.failures if f.get("status") == "done")
             elapsed = self.elapsed_base
             if self.started_at and self.running:
                 elapsed += int((time.time() - self.started_at) * 1000)
             active = sum(1 for item in self.queue if item.get("status") == "active")
             waiting = sum(1 for item in self.queue if item.get("status") == "waiting")
+            paused_disk_count = sum(1 for item in self.queue if item.get("status") == "paused_disk_full")
             return {
                 "queue": queue,
                 "failures": failures,
+                "pendingFailureCount": pending_failures,
+                "recoveredFailureCount": recovered_failures,
                 "settings": dict(self.settings),
                 "running": self.running,
                 "paused": self.paused,
-                "busy": active > 0 or waiting > 0,
+                "diskPaused": self.disk_paused,
+                "diskPauseReason": self.disk_pause_reason,
+                "diskPauseAt": self.disk_pause_at,
+                "stateSaveError": self._state_save_error,
+                "busy": active > 0 or waiting > 0 or paused_disk_count > 0,
                 "activeCount": active,
+                "pausedDiskCount": paused_disk_count,
                 "round": self.round,
                 "roundSummary": self.round_summary,
                 "elapsedMs": elapsed,
@@ -1299,6 +1574,111 @@ class AppState:
                 "cmdHistory": list(self.cmd_history[-50:]),
                 "env": self.env_snapshot(),
             }
+
+    @staticmethod
+    def _existing_probe_path(path: Path) -> Path:
+        cur = path
+        while not cur.exists():
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+        return cur
+
+    def _get_disk_usage_info(self) -> dict:
+        with self.lock:
+            settings_copy = dict(self.settings)
+        raw_out = Path(settings_copy.get("output") or xdl.DEFAULT_OUTPUT_DIR)
+        probe_path = self._existing_probe_path(raw_out)
+        try:
+            du = shutil.disk_usage(str(probe_path))
+            total_bytes = int(getattr(du, "total", 0) or 0)
+            used_bytes = int(getattr(du, "used", 0) or 0)
+            free_bytes = int(getattr(du, "free", 0) or 0)
+            reserve_bytes, resume_bytes = compute_disk_thresholds(total_bytes, settings_copy)
+            low_space = free_bytes < reserve_bytes
+            can_resume = free_bytes >= resume_bytes
+            return {
+                "available": True,
+                "totalBytes": total_bytes,
+                "usedBytes": used_bytes,
+                "freeBytes": free_bytes,
+                "reserveBytes": int(reserve_bytes),
+                "resumeBytes": int(resume_bytes),
+                "lowSpace": bool(low_space),
+                "canResume": bool(can_resume),
+                "outputDir": str(raw_out),
+            }
+        except OSError:
+            reserve_bytes, resume_bytes = compute_disk_thresholds(0, settings_copy)
+            return {
+                "available": False,
+                "totalBytes": 0,
+                "usedBytes": 0,
+                "freeBytes": 0,
+                "reserveBytes": int(reserve_bytes),
+                "resumeBytes": int(resume_bytes),
+                "lowSpace": False,
+                "canResume": False,
+                "outputDir": str(raw_out),
+            }
+
+    def _scan_local_storage_usage(self, output_root: Path, active_users: set[str], flat: bool) -> dict:
+        """Compute local pending-upload bytes and active-download bytes (including .part/.tmp)."""
+        now_mono = time.monotonic()
+        cached_at, cached_val = self._storage_usage_cache
+        if cached_val and (now_mono - cached_at) < 2.0 and cached_val.get("_root") == str(output_root):
+            return {k: v for k, v in cached_val.items() if k != "_root"}
+        pending_bytes = 0
+        pending_files = 0
+        active_bytes = 0
+        active_files = 0
+        part_bytes = 0
+        part_files = 0
+        active_lower = {u.lower() for u in active_users if u}
+        if output_root.is_dir():
+            try:
+                for path in output_root.rglob("*"):
+                    if not path.is_file():
+                        continue
+                    try:
+                        fsize = int(path.stat().st_size)
+                    except OSError:
+                        continue
+                    is_part = path.suffix.lower() in {".part", ".tmp"} or path.name.lower().endswith((".part", ".tmp"))
+                    in_active_user = False
+                    if active_lower:
+                        if flat:
+                            in_active_user = any(path.name.lower().startswith(f"{u}_") for u in active_lower)
+                        else:
+                            try:
+                                rel_parts = path.relative_to(output_root).parts
+                                in_active_user = bool(rel_parts and rel_parts[0].lower() in active_lower)
+                            except ValueError:
+                                in_active_user = False
+                    if is_part:
+                        part_bytes += fsize
+                        part_files += 1
+                        active_bytes += fsize
+                        active_files += 1
+                    else:
+                        pending_bytes += fsize
+                        pending_files += 1
+                        if in_active_user:
+                            active_bytes += fsize
+                            active_files += 1
+            except OSError:
+                pass
+        result = {
+            "pendingUploadBytes": pending_bytes,
+            "pendingUploadFiles": pending_files,
+            "activeDownloadBytes": active_bytes,
+            "activeDownloadFiles": active_files,
+            "activePartBytes": part_bytes,
+            "activePartFiles": part_files,
+        }
+        self._storage_usage_cache = (now_mono, {**result, "_root": str(output_root)})
+        return result
 
     def _rclone_conf_mtime(self) -> int:
         try:
@@ -1360,23 +1740,28 @@ class AppState:
             proxy_online = self._proxy_online
         else:
             proxy_online = proxy_mode == "manual"
-        try:
-            out_path = Path(self.settings.get("output") or xdl.DEFAULT_OUTPUT_DIR)
-            out_path.mkdir(parents=True, exist_ok=True)
-            du = shutil.disk_usage(str(out_path))
-            storage_info = {
-                "totalBytes": du.total,
-                "usedBytes": du.used,
-                "freeBytes": du.free,
-                "outputDir": str(out_path),
+        du_info = self._get_disk_usage_info()
+        with self.lock:
+            active_users = {
+                it["user"] for it in self.queue
+                if it.get("status") in {"active", "paused_disk_full"}
             }
-        except OSError:
-            storage_info = {
-                "totalBytes": 0,
-                "usedBytes": 0,
-                "freeBytes": 0,
-                "outputDir": str(self.settings.get("output", "")),
-            }
+            out_dir_path = Path(self.settings.get("output") or xdl.DEFAULT_OUTPUT_DIR)
+            flat_layout = self.settings.get("layout") == "flat"
+        local_usage = self._scan_local_storage_usage(out_dir_path, active_users, flat_layout)
+        with self.lock:
+            disk_paused = bool(self.disk_paused)
+            disk_pause_reason = self.disk_pause_reason
+            disk_pause_at = self.disk_pause_at
+            db_health_snap = dict(self.db_health)
+        storage_info = {
+            **du_info,
+            **local_usage,
+            "diskPaused": disk_paused,
+            "diskPauseReason": disk_pause_reason,
+            "diskPauseAt": disk_pause_at,
+            "autoResumeCondition": f"剩余空间 ≥ {human_size(du_info['resumeBytes'])}（预留 {human_size(du_info['reserveBytes'])}）",
+        }
         rc = self.probe_rclone()
         cloud_target = sanitize_cloud_target(self.settings.get("cloudSyncTarget"))
         target_remote = cloud_target.split(":", 1)[0]
@@ -1453,6 +1838,7 @@ class AppState:
             "store": {
                 **self.store_summary,
                 "ready": self.store_ready,
+                "dbHealth": db_health_snap,
             },
         }
 
@@ -1474,8 +1860,20 @@ class AppState:
     def _prepare_store(self) -> None:
         try:
             xdl.ensure_download_store()
+            health = xdl.check_sqlite_health()
+            with self.lock:
+                self.db_health = health
+            if not health.get("ok", True):
+                self.add_log("warn", f"[sqlite] 启动完整性检查异常: {health.get('databases')}")
             result = xdl.backfill_output(self.settings["output"])
-            summary = xdl.media_summary()
+            try:
+                summary = xdl.media_summary()
+            except Exception:
+                summary = {
+                    "media": self.store_summary.get("media", 0),
+                    "tweets": self.store_summary.get("tweets", 0),
+                    "bytes": self.store_summary.get("bytes", 0),
+                }
             with self.lock:
                 self.store_summary = {
                     "media": summary["media"],
@@ -1572,7 +1970,14 @@ class AppState:
                     self._resolve_root_folder_url(rclone_bin, target, force=False)
                 except Exception as exc:
                     self.add_log("warn", f"[cloud-sync] 重建档案时解析根目录失败: {exc}")
-            summary = xdl.media_summary()
+            try:
+                summary = xdl.media_summary()
+            except Exception:
+                summary = {
+                    "media": self.store_summary.get("media", 0),
+                    "tweets": self.store_summary.get("tweets", 0),
+                    "bytes": self.store_summary.get("bytes", 0),
+                }
             with self.lock:
                 self.store_summary = {
                     "media": summary["media"],
@@ -1665,17 +2070,52 @@ class AppState:
                 "cloudUserFolders": dict(self.cloud_user_folders),
                 "cloudQuota": dict(self.cloud_quota) if isinstance(self.cloud_quota, dict) else None,
                 "traffic": dict(self.traffic_state),
+                "diskPaused": self.disk_paused,
+                "diskPauseReason": self.disk_pause_reason,
+                "diskPauseAt": self.disk_pause_at,
+                "diskResumeWasRunning": self._disk_resume_was_running,
             }
+        tmp: Path | None = None
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.state_file.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps(data, indent=2, ensure_ascii=False),
-                encoding="utf-8",
+            payload_bytes = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+            tmp = self.state_file.with_name(
+                f".{self.state_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
             )
+            with open(tmp, "wb") as handle:
+                handle.write(payload_bytes)
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass
+            if tmp.stat().st_size != len(payload_bytes):
+                raise OSError(errno.ENOSPC, "Incomplete state write")
             os.replace(tmp, self.state_file)
-        except OSError:
-            pass
+            tmp = None
+            with self.lock:
+                self._state_save_error = None
+        except OSError as exc:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            now_mono = time.monotonic()
+            should_log = False
+            with self.lock:
+                self._state_save_error = _redact_log_text(str(exc))
+                if now_mono - self._last_save_err_log_mono >= 30.0:
+                    self._last_save_err_log_mono = now_mono
+                    should_log = True
+                if is_disk_full_error(exc):
+                    self._enter_disk_full_pause_locked(
+                        reason=f"状态保存失败（磁盘空间不足）: {exc}",
+                        trigger_sync=True,
+                        mark_dirty=False,
+                    )
+            if should_log:
+                self.add_log("error", f"保存 gui_state.json 失败（保留原文件未覆盖）: {exc}")
 
     def _compute_traffic_raw_locked(self) -> int:
         ts = self.traffic_state
@@ -2080,15 +2520,17 @@ class AppState:
             with self.lock:
                 retry_ids = [
                     f["id"] for f in self.failures
-                    if f.get("status") == "failed"
-                    and f.get("reason") != "notfound"
-                    and f.get("tries", 1) < self.settings["maxRetries"]
+                    if is_failure_retryable(f, self.settings["maxRetries"])
                 ]
             if not retry_ids:
                 msg = "失败队列中没有可重试的项目"
                 self.add_log("warn", msg)
                 return {"ok": True, "action": "retry", "message": msg, "state": self.snapshot()}
             res = self.retry_failures(retry_ids)
+            if res.get("diskFull") and not res.get("queued"):
+                err = res.get("error") or "磁盘空间不足，已暂停重试并触发云盘同步"
+                self.add_log("warn", err)
+                return {"ok": False, "error": err, "diskFull": True, "state": self.snapshot()}
             msg = f"已加入 {res.get('queued', 0)} 个失败项重试"
             self.add_log("info", msg)
             return {"ok": True, "action": "retry", "message": msg, "state": self.snapshot()}
@@ -2210,7 +2652,7 @@ class AppState:
                 if item.get("taskKind", "account") != "tweet" and item["user"].lower() in wanted:
                     item.pop("settingsOverride", None)
                     item["filterSummary"] = filt_label
-                    if item.get("status") in {"done", "failed", "paused"}:
+                    if item.get("status") in {"done", "failed", "paused", "paused_disk_full"}:
                         item["status"] = "waiting"
                         item["progress"] = 0
                         item["error"] = None
@@ -2236,11 +2678,35 @@ class AppState:
         return settings
 
     def start(self, *, requeue_done: bool = True, resume_paused: bool = True) -> None:
+        info = self._get_disk_usage_info()
         with self.lock:
+            if self.disk_paused or info.get("lowSpace"):
+                if info.get("lowSpace"):
+                    self._enter_disk_full_pause_locked(
+                        reason=f"磁盘剩余 {human_size(info['freeBytes'])} 低于安全预留 {human_size(info['reserveBytes'])}",
+                        free_bytes=info["freeBytes"],
+                        reserve_bytes=info["reserveBytes"],
+                        trigger_sync=True,
+                    )
+                    self._disk_resume_was_running = True
+                    return
+                health = xdl.check_sqlite_health()
+                self.db_health = health
+                if not health.get("ok", True):
+                    self.disk_pause_reason = "SQLite 数据库完整性异常，请检查后恢复"
+                    self.add_log("error", f"无法恢复下载：{self.disk_pause_reason}")
+                    self.mark_dirty()
+                    return
+                self.disk_paused = False
+                self.disk_pause_reason = ""
+                self.disk_pause_at = None
+                self._disk_resume_was_running = False
             filt_label = describe_filter(self.settings)
             for item in self.queue:
-                if resume_paused and item.get("status") == "paused":
+                if resume_paused and item.get("status") in {"paused", "paused_disk_full"}:
                     item["status"] = "waiting"
+                    if item.get("error"):
+                        item["error"] = None
                     item["filterSummary"] = describe_filter(self._effective_item_settings_locked(item))
                 elif requeue_done and item.get("status") == "done":
                     item.pop("settingsOverride", None)
@@ -2270,6 +2736,7 @@ class AppState:
     def pause(self) -> None:
         with self.lock:
             self.paused = True
+            self._disk_resume_was_running = False
             if self.started_at:
                 self.elapsed_base += int((time.time() - self.started_at) * 1000)
                 self.started_at = None
@@ -2282,12 +2749,17 @@ class AppState:
         with self.lock:
             self.running = False
             self.paused = False
+            self.disk_paused = False
+            self.disk_pause_reason = ""
+            self.disk_pause_at = None
+            self._disk_resume_was_running = False
             if self.started_at:
                 self.elapsed_base += int((time.time() - self.started_at) * 1000)
                 self.started_at = None
             for item in self.queue:
-                if item.get("status") in {"active", "waiting"}:
+                if item.get("status") in {"active", "waiting", "paused_disk_full"}:
                     item["_stopped"] = True
+                    item.pop("_diskPaused", None)
                     item["status"] = "paused"
                     item["error"] = None
             for process in list(self.processes.values()):
@@ -2302,6 +2774,230 @@ class AppState:
             self.mark_dirty()
             return {"ok": True}
 
+    def _enter_disk_full_pause_locked(
+        self,
+        reason: str,
+        *,
+        free_bytes: int | None = None,
+        reserve_bytes: int | None = None,
+        trigger_sync: bool = True,
+        mark_dirty: bool = True,
+    ) -> None:
+        was_paused = self.disk_paused
+        clean_reason = _redact_log_text(reason or "磁盘可用空间低于安全预留")
+        self.disk_paused = True
+        self.disk_pause_reason = clean_reason
+        if not self.disk_pause_at:
+            self.disk_pause_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        if self.running or any(
+            it.get("status") in {"active", "waiting", "paused_disk_full"}
+            for it in self.queue
+        ):
+            self._disk_resume_was_running = True
+        if self.started_at:
+            self.elapsed_base += int((time.time() - self.started_at) * 1000)
+            self.started_at = None
+        for item in self.queue:
+            if item.get("status") == "active":
+                item["_diskPaused"] = True
+                item["status"] = "paused_disk_full"
+                item["resumeFullScan"] = True
+                item["error"] = clean_reason
+                active_fids = list(item.pop("_activeRetryFailureIds", []))
+                if active_fids:
+                    existing_rids = list(item.get("_retryFailureIds") or [])
+                    for fid in active_fids:
+                        if fid not in existing_rids:
+                            existing_rids.append(fid)
+                    item["_retryFailureIds"] = existing_rids
+                    for f in self.failures:
+                        if f.get("id") in active_fids and f.get("status") == "queued":
+                            f["status"] = "failed"
+                proc = self.processes.get(item["id"])
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+        if not was_paused:
+            space_note = (
+                f"（剩余 {human_size(free_bytes)} / 预留 {human_size(reserve_bytes)}）"
+                if free_bytes is not None and reserve_bytes is not None
+                else ""
+            )
+            self.add_log(
+                "warn",
+                f"[disk-guard] 触发磁盘背压暂停{space_note}：{clean_reason}（已保留 .part 断点，不消耗重试次数）",
+            )
+        if trigger_sync and self.settings.get("cloudSyncEnabled"):
+            self._trigger_disk_pressure_sync_locked(force=True)
+        if mark_dirty:
+            self.mark_dirty()
+
+    def _handle_disk_full_during_item(
+        self,
+        item_id: int,
+        user: str,
+        error_msg: str,
+        *,
+        record_failure: bool = True,
+    ) -> None:
+        clean_err = _redact_log_text(error_msg)
+        with self.lock:
+            item = self._find_item(item_id)
+            if item is not None:
+                if record_failure:
+                    self._add_failure_locked(
+                        item,
+                        {
+                            "name": f"@{user} 账号级失败",
+                            "reason": "disk_full",
+                            "note": clean_err,
+                            "tweetId": None,
+                            "size": "—",
+                        },
+                    )
+                    item["failedCount"] = len(self._pending_for(item["id"]))
+                item["_diskPaused"] = True
+                item["status"] = "paused_disk_full"
+                item["resumeFullScan"] = True
+                item["error"] = clean_err
+            self._enter_disk_full_pause_locked(reason=clean_err, trigger_sync=True)
+
+    def _maybe_resume_from_disk_pause_locked(self, info: dict) -> bool:
+        if not self.disk_paused:
+            return True
+        if not info.get("available") or not info.get("canResume"):
+            return False
+        health = xdl.check_sqlite_health()
+        self.db_health = health
+        if not health.get("ok", True):
+            self.disk_pause_reason = "SQLite WAL/完整性校验未通过，暂不自动恢复"
+            self.mark_dirty()
+            return False
+        resumed_items = 0
+        for item in self.queue:
+            if item.get("status") == "paused_disk_full":
+                item["status"] = "waiting"
+                item["error"] = None
+                item.pop("_diskPaused", None)
+                resumed_items += 1
+        self.disk_paused = False
+        self.disk_pause_reason = ""
+        self.disk_pause_at = None
+        if self._disk_resume_was_running or resumed_items > 0:
+            self.running = True
+            self.paused = False
+            if self.started_at is None:
+                self.started_at = time.time()
+        self._disk_resume_was_running = False
+        self.add_log(
+            "ok",
+            f"[disk-guard] 磁盘空间已恢复（剩余 {human_size(info['freeBytes'])} ≥ 恢复阈值 {human_size(info['resumeBytes'])}），自动恢复 {resumed_items} 个任务",
+        )
+        self.mark_dirty()
+        return True
+
+    def _check_disk_backpressure(self, *, force: bool = False) -> bool:
+        """Check free disk space, pause downloads on low space, dispatch stage-sync, and auto-resume when freed."""
+        now_mono = time.monotonic()
+        if not force and (now_mono - self._last_disk_check_mono) < DISK_MONITOR_INTERVAL_SEC:
+            return self.disk_paused
+        self._last_disk_check_mono = now_mono
+        info = self._get_disk_usage_info()
+        with self.lock:
+            if self.disk_paused:
+                if info.get("available") and info.get("canResume"):
+                    if self._maybe_resume_from_disk_pause_locked(info):
+                        return False
+                elif self.settings.get("cloudSyncEnabled"):
+                    self._trigger_disk_pressure_sync_locked(force=False)
+                return True
+
+            has_work = self.running or any(
+                it.get("status") in {"active", "waiting"} for it in self.queue
+            )
+            if not has_work:
+                return False
+            if info.get("lowSpace"):
+                self._enter_disk_full_pause_locked(
+                    reason=f"磁盘剩余 {human_size(info['freeBytes'])} 低于安全预留 {human_size(info['reserveBytes'])}",
+                    free_bytes=info["freeBytes"],
+                    reserve_bytes=info["reserveBytes"],
+                    trigger_sync=True,
+                )
+                return True
+
+            if (
+                self.settings.get("cloudSyncEnabled")
+                and self.settings.get("cloudSyncDeleteLocal", True)
+                and not self.cloud_syncing
+                and not self._cloud_dispatch_active
+                and not self._stage_sync_dispatch_active
+                and (now_mono - self._last_stage_sync_mono) >= 10.0
+            ):
+                output_root = Path(self.settings["output"]).resolve()
+                flat = self.settings.get("layout") == "flat"
+                stageable = self.collect_stageable_files(output_root, flat=flat)
+                if stageable:
+                    stage_bytes = sum(rec["size"] for rec in stageable)
+                    tight_headroom = (
+                        bool(info.get("available"))
+                        and info.get("freeBytes", 0) < (info.get("reserveBytes", 0) + STAGE_SYNC_WARNING_HEADROOM_BYTES)
+                    )
+                    if (
+                        tight_headroom
+                        or stage_bytes >= STAGE_SYNC_BYTES_THRESHOLD
+                        or len(stageable) >= STAGE_SYNC_FILES_THRESHOLD
+                    ):
+                        self._last_stage_sync_mono = now_mono
+                        self._dispatch_stage_sync_locked()
+            return False
+
+    def resume_from_disk_pause(self) -> dict:
+        """Manually verify disk space & SQLite health to resume from disk pause, or trigger sync if still low."""
+        info = self._get_disk_usage_info()
+        with self.lock:
+            if not self.disk_paused:
+                return {"ok": True, "resumed": True, "diskPaused": False}
+            if info.get("available") and info.get("freeBytes", 0) < info.get("reserveBytes", 0):
+                if self.settings.get("cloudSyncEnabled"):
+                    self._trigger_disk_pressure_sync_locked(force=True)
+                return {
+                    "ok": False,
+                    "resumed": False,
+                    "diskPaused": True,
+                    "error": f"磁盘剩余 {human_size(info['freeBytes'])} 仍低于安全预留 {human_size(info['reserveBytes'])}，已触发云盘同步释放空间",
+                }
+            health = xdl.check_sqlite_health()
+            self.db_health = health
+            if not health.get("ok", True):
+                return {
+                    "ok": False,
+                    "resumed": False,
+                    "diskPaused": True,
+                    "error": "SQLite 完整性校验未通过，暂无法恢复",
+                }
+            resumed_items = 0
+            for item in self.queue:
+                if item.get("status") == "paused_disk_full":
+                    item["status"] = "waiting"
+                    item["error"] = None
+                    item.pop("_diskPaused", None)
+                    resumed_items += 1
+            self.disk_paused = False
+            self.disk_pause_reason = ""
+            self.disk_pause_at = None
+            if self._disk_resume_was_running or resumed_items > 0:
+                self.running = True
+                self.paused = False
+                if self.started_at is None:
+                    self.started_at = time.time()
+            self._disk_resume_was_running = False
+            self.add_log("ok", f"[disk-guard] 手动恢复下载队列（恢复 {resumed_items} 个任务）")
+            self.mark_dirty()
+            return {"ok": True, "resumed": True, "diskPaused": False, "resumedItems": resumed_items}
+
     def _scheduler_loop(self) -> None:
         while not self.stop.is_set():
             try:
@@ -2311,7 +3007,10 @@ class AppState:
             time.sleep(0.4)
 
     def _scheduler_tick(self) -> None:
+        disk_blocked = self._check_disk_backpressure()
         with self.lock:
+            if disk_blocked or self.disk_paused:
+                return
             if not self.running or self.paused:
                 return
             active = sum(1 for item in self.queue if item.get("status") == "active")
@@ -2322,16 +3021,28 @@ class AppState:
                     self._launch(item)
             active = sum(1 for item in self.queue if item.get("status") == "active")
             waiting = [item for item in self.queue if item.get("status") == "waiting"]
-            if active == 0 and not waiting:
+            if active == 0 and not waiting and not self.disk_paused:
                 self._finish_round()
 
     def _launch(self, item: dict) -> None:
+        info = self._get_disk_usage_info()
+        if self.disk_paused or info.get("lowSpace"):
+            self._enter_disk_full_pause_locked(
+                reason=f"磁盘剩余 {human_size(info['freeBytes'])} 低于安全预留 {human_size(info['reserveBytes'])}",
+                free_bytes=info["freeBytes"],
+                reserve_bytes=info["reserveBytes"],
+                trigger_sync=True,
+            )
+            return
         item["status"] = "active"
         item["progress"] = 2
         item["error"] = None
         item["_startedAt"] = time.time()
+        item["_stageSyncedCount"] = 0
         item.pop("_stopped", None)
+        item.pop("_diskPaused", None)
         failure_ids = list(item.pop("_retryFailureIds", []))
+        item["_activeRetryFailureIds"] = list(failure_ids)
         item["retryOnly"] = bool(failure_ids)
         for failure in self.failures:
             if failure["id"] in failure_ids:
@@ -2365,14 +3076,26 @@ class AppState:
             self._run_item(item_id, user, failure_ids, settings)
         except Exception as exc:
             traceback.print_exc()
+            if is_disk_full_error(exc):
+                err_note = _redact_log_text(f"内部错误: {exc}")
+                self.add_log("warn", f"@{user} 遭遇磁盘空间/SQLite 写满，已暂停等待释放: {err_note}", user=user)
+                self._handle_disk_full_during_item(item_id, user, err_note, record_failure=True)
+                with self.lock:
+                    item = self._find_item(item_id)
+                    if item is not None:
+                        item.pop("_retryFailureIds", None)
+                    self.processes.pop(item_id, None)
+                    self.mark_dirty()
+                return
             self.add_log("error", f"@{user} 内部异常: {exc}", user=user)
             with self.lock:
                 item = self._find_item(item_id)
                 if item is not None:
                     item["status"] = "failed"
                     item["progress"] = 100
-                    item["error"] = f"内部错误: {exc}"
+                    item["error"] = _redact_log_text(f"内部错误: {exc}")
                     item.pop("_retryFailureIds", None)
+                    item.pop("_activeRetryFailureIds", None)
                 self.processes.pop(item_id, None)
                 self.mark_dirty()
 
@@ -2416,12 +3139,14 @@ class AppState:
             targets.append((target, []))
 
         new_failures: list[dict] = []
-        run_stats = {"newFiles": 0, "skippedFiles": 0, "recentMedia": []}
+        run_stats = {"newFiles": 0, "skippedFiles": 0, "recentMedia": [], "diskPaused": False}
         ok = True
         for target, ids in targets:
             with self.lock:
                 current = self._find_item(item_id)
-                if current is None or current.get("_stopped"):
+                if current is None or current.get("_stopped") or current.get("_diskPaused"):
+                    if current is not None and current.get("_diskPaused"):
+                        run_stats["diskPaused"] = True
                     break
             target_ok, failures, stats = self._run_gallery(
                 item_id, user, target, settings,
@@ -2433,6 +3158,17 @@ class AppState:
             run_stats["skippedFiles"] += int(stats.get("skippedFiles") or 0)
             if stats.get("recentMedia"):
                 run_stats["recentMedia"] = stats["recentMedia"]
+            if stats.get("diskPaused"):
+                run_stats["diskPaused"] = True
+                for failure in failures:
+                    if not any(
+                        known["user"].lower() == failure["user"].lower()
+                        and known["name"] == failure["name"]
+                        for known in new_failures
+                    ):
+                        failure["_retryIds"] = ids
+                        new_failures.append(failure)
+                break
             for failure in failures:
                 if not any(
                     known["user"].lower() == failure["user"].lower()
@@ -2446,11 +3182,16 @@ class AppState:
             item = self._find_item(item_id)
             if item is None:
                 return
+            stage_synced_cnt = int(item.pop("_stageSyncedCount", 0) or 0)
+            if stage_synced_cnt > 0:
+                run_stats["newFiles"] += stage_synced_cnt
             if item.pop("_stopped", False):
                 item["status"] = "paused"
                 item["error"] = None
                 item["retryOnly"] = False
                 item.pop("_retryFailureIds", None)
+                item.pop("_activeRetryFailureIds", None)
+                item.pop("_diskPaused", None)
                 item["newFiles"] = int(run_stats["newFiles"])
                 item["skippedFiles"] = int(run_stats["skippedFiles"])
                 item["files"] = count_user_files(Path(output), user, flat)
@@ -2458,6 +3199,46 @@ class AppState:
                 self.mark_dirty()
                 return
 
+            has_disk_full_failure = any(f.get("reason") == "disk_full" for f in new_failures)
+            if run_stats["diskPaused"] or item.pop("_diskPaused", False) or has_disk_full_failure:
+                for failure in new_failures:
+                    if failure.get("reason") == "disk_full":
+                        self._add_failure_locked(item, failure)
+                active_fids = list(item.pop("_activeRetryFailureIds", []))
+                if active_fids:
+                    existing_rids = list(item.get("_retryFailureIds") or [])
+                    for fid in active_fids:
+                        if fid not in existing_rids:
+                            existing_rids.append(fid)
+                    item["_retryFailureIds"] = existing_rids
+                    for f in self.failures:
+                        if f.get("id") in active_fids and f.get("status") == "queued":
+                            f["status"] = "failed"
+                local_files_count = count_user_files(Path(output), user, flat)
+                try:
+                    item["downloadedTotal"] = xdl.media_count(user)
+                    item["recentMedia"] = xdl.recent_media(user, 6)
+                except Exception:
+                    item["downloadedTotal"] = int(item.get("downloadedTotal") or local_files_count)
+                item["files"] = max(local_files_count, int(item.get("downloadedTotal") or 0))
+                item["newFiles"] = int(run_stats["newFiles"])
+                item["skippedFiles"] = int(run_stats["skippedFiles"])
+                item["status"] = "paused_disk_full"
+                item["resumeFullScan"] = True
+                item["retryOnly"] = False
+                disk_note = next(
+                    (f.get("note") for f in new_failures if f.get("reason") == "disk_full" and f.get("note")),
+                    self.disk_pause_reason or "磁盘空间不足，已暂停等待云盘同步释放",
+                )
+                item["error"] = _redact_log_text(str(disk_note))
+                item["failedCount"] = len(self._pending_for(item["id"]))
+                self._sync_round_summary_locked()
+                self._enter_disk_full_pause_locked(reason=item["error"], trigger_sync=True)
+                self.processes.pop(item_id, None)
+                self.mark_dirty()
+                return
+
+            item.pop("_activeRetryFailureIds", None)
             recovered = 0
             if failure_ids:
                 by_name = {failure["name"]: failure for failure in new_failures}
@@ -2522,6 +3303,7 @@ class AppState:
             elif ok:
                 item["status"] = "done"
                 item["error"] = None
+                item.pop("resumeFullScan", None)
             else:
                 item["status"] = "failed"
                 item["error"] = "下载失败"
@@ -2541,6 +3323,7 @@ class AppState:
                 self.add_log("error", f"@{user} 结束，存在 {item['failedCount'] or 1} 项失败", user=user)
             if recovered:
                 item["retried"] = True
+            self._sync_round_summary_locked()
             deferred = item.pop("_deferredRetryIds", None)
             if deferred:
                 item["_retryFailureIds"] = deferred
@@ -2578,13 +3361,22 @@ class AppState:
         is_tweet: bool,
         include_quoted: bool = False,
     ) -> tuple[bool, list[dict], dict]:
-        empty_stats = {"newFiles": 0, "skippedFiles": 0, "recentMedia": []}
+        empty_stats = {"newFiles": 0, "skippedFiles": 0, "recentMedia": [], "diskPaused": False}
+        disk_info = self._get_disk_usage_info()
+        if self.disk_paused or disk_info.get("lowSpace"):
+            reason_msg = (
+                self.disk_pause_reason
+                or f"磁盘剩余 {human_size(disk_info['freeBytes'])} 低于安全预留 {human_size(disk_info['reserveBytes'])}"
+            )
+            self._handle_disk_full_during_item(item_id, user, reason_msg, record_failure=False)
+            return False, [], {**empty_stats, "diskPaused": True}
+
         cookies_config, proxy, env_err = self._resolve_gallery_env(settings)
         if env_err:
             return False, [{
                 "user": user,
                 "name": f"@{user} 账号级失败",
-                "reason": "forbidden",
+                "reason": "config_error",
                 "note": env_err,
                 "tweetId": None,
                 "size": "—",
@@ -2596,15 +3388,22 @@ class AppState:
         try:
             media_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
+            err_note = _redact_log_text(f"无法创建输出目录: {exc}")
+            if is_disk_full_error(exc):
+                self._handle_disk_full_during_item(item_id, user, err_note, record_failure=True)
+                return False, [], {**empty_stats, "diskPaused": True}
             return False, [{
                 "user": user,
                 "name": f"@{user} 账号级失败",
-                "reason": "forbidden",
-                "note": _redact_log_text(f"无法创建输出目录: {exc}"),
+                "reason": "config_error",
+                "note": err_note,
                 "tweetId": None,
                 "size": "—",
             }], empty_stats
 
+        with self.lock:
+            cur_item = self._find_item(item_id)
+            resume_full_scan = bool(cur_item and cur_item.get("resumeFullScan"))
         media_type = xdl.normalize_media_type(settings.get("mediaType"))
         max_duration = effective_max_duration(settings)
         args = SimpleNamespace(
@@ -2612,7 +3411,7 @@ class AppState:
             media_only=bool(settings.get("mediaOnly")) and not is_tweet,
             limit=settings.get("limit") or 0,
             incremental=bool(settings.get("incremental", True)),
-            stop_after_skips=int(settings.get("stopAfterSkips") or 0),
+            stop_after_skips=0 if resume_full_scan else int(settings.get("stopAfterSkips") or 0),
             media_type=media_type,
             max_duration=max_duration,
             quoted=bool(include_quoted),
@@ -2622,14 +3421,34 @@ class AppState:
             self.backfilled.add(backfill_key)
             try:
                 xdl.backfill_directory(media_dir, user)
-            except Exception:
+            except Exception as exc:
                 self.backfilled.discard(backfill_key)
+                if is_disk_full_error(exc):
+                    self._handle_disk_full_during_item(item_id, user, f"归档数据库写入失败: {exc}", record_failure=True)
+                    return False, [], {**empty_stats, "diskPaused": True}
         before = xdl.snapshot_file_map(media_dir)
-        config = xdl.build_config(user, str(output_dir), cookies_config, args)
-        css = user.replace("/", "_")
-        config_path = Path(tempfile.gettempdir()) / f"xdl_gui_{css}_{os.getpid()}_{time.time_ns()}.json"
+        config_path = Path(tempfile.gettempdir()) / f"xdl_gui_{user.replace('/', '_')}_{os.getpid()}_{time.time_ns()}.json"
         log_path = config_path.with_suffix(".log")
-        proxy_has_creds = _prepare_gallery_config(config_path, config, proxy)
+        try:
+            config = xdl.build_config(user, str(output_dir), cookies_config, args)
+            proxy_has_creds = _prepare_gallery_config(config_path, config, proxy)
+        except Exception as exc:
+            for path in (config_path, log_path):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if is_disk_full_error(exc):
+                self._handle_disk_full_during_item(item_id, user, f"写入下载配置失败: {exc}", record_failure=True)
+                return False, [], {**empty_stats, "diskPaused": True}
+            return False, [{
+                "user": user,
+                "name": f"@{user} 账号级失败",
+                "reason": "config_error",
+                "note": _redact_log_text(f"准备下载配置失败: {exc}"),
+                "tweetId": None,
+                "size": "—",
+            }], empty_stats
         cmd = [
             sys.executable, "-m", "gallery_dl",
             "--config", str(config_path),
@@ -2668,9 +3487,22 @@ class AppState:
                         if len(lines) > 4000:
                             lines = lines[-2500:]
                         self.add_log(classify_log_line(stripped), stripped, user=user)
+                        if is_disk_full_error(stripped):
+                            self._handle_disk_full_during_item(item_id, user, stripped, record_failure=True)
+                            try:
+                                process.terminate()
+                            except OSError:
+                                pass
+                            break
+                        if self._check_disk_backpressure():
+                            try:
+                                process.terminate()
+                            except OSError:
+                                pass
+                            break
                         with self.lock:
                             item = self._find_item(item_id)
-                            if item is None or item.get("_stopped"):
+                            if item is None or item.get("_stopped") or item.get("_diskPaused"):
                                 process.terminate()
                                 break
                             elapsed = time.time() - item.get("_startedAt", time.time())
@@ -2683,6 +3515,8 @@ class AppState:
             err_line = f"[xdl][error] {exc}"
             lines.append(err_line)
             self.add_log("error", err_line, user=user)
+            if is_disk_full_error(exc):
+                self._handle_disk_full_during_item(item_id, user, str(exc), record_failure=True)
             returncode = 1
         finally:
             with self.lock:
@@ -2705,19 +3539,43 @@ class AppState:
         with self.lock:
             item = self._find_item(item_id)
             stopped = bool(item and item.get("_stopped"))
-        if stopped:
-            new_files = xdl.collect_new_files(media_dir, user, before)
+            disk_paused_item = bool(item and item.get("_diskPaused"))
+        if stopped or disk_paused_item:
+            try:
+                new_files = xdl.collect_new_files(media_dir, user, before)
+            except Exception:
+                new_files = []
+            try:
+                total_media = xdl.media_count(user)
+                recent_media_list = xdl.recent_media(user, 6)
+            except Exception:
+                total_media = 0
+                recent_media_list = []
             return True, [], {
                 "newFiles": len(new_files),
                 "skippedFiles": 0,
-                "totalMedia": xdl.media_count(user),
-                "recentMedia": xdl.recent_media(user, 6),
+                "totalMedia": total_media,
+                "recentMedia": recent_media_list,
+                "diskPaused": disk_paused_item,
             }
 
         failures = parse_failures(
             "\n".join(lines), user, str(output_dir), returncode, flat=flat_layout
         )
-        new_files = xdl.collect_new_files(media_dir, user, before)
+        try:
+            new_files = xdl.collect_new_files(media_dir, user, before)
+        except Exception as exc:
+            new_files = []
+            if is_disk_full_error(exc):
+                self._handle_disk_full_during_item(item_id, user, f"记录下载档案失败: {exc}", record_failure=True)
+                return False, [{
+                    "user": user,
+                    "name": f"@{user} 账号级失败",
+                    "reason": "disk_full",
+                    "note": _redact_log_text(f"记录下载档案失败: {exc}"),
+                    "tweetId": None,
+                    "size": "—",
+                }], {**empty_stats, "diskPaused": True}
         skipped = xdl.count_skipped_from_log("\n".join(lines))
         try:
             summary = xdl.media_summary(user)
@@ -2730,15 +3588,19 @@ class AppState:
             "skippedFiles": skipped,
             "totalMedia": int(summary.get("media") or 0),
             "recentMedia": recent,
+            "diskPaused": False,
         }
         has_filter = media_type != "all" or max_duration > 0
+        with self.lock:
+            cur_item = self._find_item(item_id)
+            stage_synced_cnt = int(cur_item.get("_stageSyncedCount", 0) or 0) if cur_item else 0
         if (
             returncode == 0
             and not failures
             and not is_tweet
             and count_user_files(output_dir, user, flat_layout) == 0
         ):
-            if skipped > 0 or len(new_files) > 0 or int(stats.get("totalMedia") or 0) > 0:
+            if skipped > 0 or len(new_files) > 0 or stage_synced_cnt > 0 or int(stats.get("totalMedia") or 0) > 0:
                 self.add_log(
                     "info",
                     f"@{user} 增量检查完成，暂无新增媒体（已跳过 {skipped} 条，累计归档 {stats['totalMedia']} 个）",
@@ -3257,26 +4119,32 @@ class AppState:
         ]
 
     def _add_failure_locked(self, item: dict, failure: dict) -> dict:
+        reason = str(failure.get("reason") or "network")
+        is_disk_fault = reason == "disk_full"
         for existing in self.failures:
             if (
                 existing.get("ownerId") == item["id"]
                 and existing.get("name") == failure["name"]
                 and existing.get("status") != "done"
             ):
-                existing["reason"] = failure["reason"]
+                existing["reason"] = reason
                 existing["note"] = failure["note"]
                 existing["round"] = self.round
                 existing["size"] = failure.get("size") or existing.get("size", "—")
                 existing["status"] = "failed"
+                if is_disk_fault:
+                    existing["tries"] = int(existing.get("tries") or 0)
+                elif int(existing.get("tries") or 0) <= 0:
+                    existing["tries"] = 1
                 return existing
         record = {
             "id": self.next_failure_id,
             "ownerId": item["id"],
             "user": item["user"],
             "name": failure["name"],
-            "reason": failure["reason"],
+            "reason": reason,
             "note": failure["note"],
-            "tries": 1,
+            "tries": 0 if is_disk_fault else 1,
             "status": "failed",
             "round": self.round,
             "size": failure.get("size") or "—",
@@ -3289,6 +4157,8 @@ class AppState:
     def retry_failures(self, ids: list[int]) -> dict:
         wanted = {int(value) for value in ids}
         queued = 0
+        blocked_disk_full = False
+        info = self._get_disk_usage_info()
         with self.lock:
             if not self.running:
                 self.round += 1
@@ -3299,12 +4169,24 @@ class AppState:
                     continue
                 if failure.get("status") not in {"failed", "queued"}:
                     continue
-                if failure["reason"] == "notfound":
+                reason = str(failure.get("reason") or "")
+                if reason in NON_RETRYABLE_REASONS:
                     continue
-                if failure.get("tries", 1) >= self.settings["maxRetries"]:
-                    continue
-                failure["status"] = "queued"
-                failure["tries"] = int(failure.get("tries", 1)) + 1
+                if reason == "disk_full":
+                    if self.disk_paused or info.get("lowSpace"):
+                        blocked_disk_full = True
+                        continue
+                    failure["status"] = "queued"
+                    # Disk faults never consume retry budget.
+                    failure["tries"] = int(failure.get("tries") or 0)
+                else:
+                    if int(failure.get("tries", 1)) >= self.settings["maxRetries"]:
+                        continue
+                    if info.get("lowSpace"):
+                        blocked_disk_full = True
+                        continue
+                    failure["status"] = "queued"
+                    failure["tries"] = int(failure.get("tries", 1)) + 1
                 item = self._find_item(failure["ownerId"])
                 if item is None:
                     continue
@@ -3313,17 +4195,33 @@ class AppState:
                 else:
                     item.setdefault("_retryFailureIds", []).append(failure["id"])
                     item["status"] = "waiting"
+                    if reason == "disk_full":
+                        item["resumeFullScan"] = True
                 item["retryOnly"] = True
                 queued += 1
+            if blocked_disk_full and queued == 0:
+                self._enter_disk_full_pause_locked(
+                    reason=f"磁盘剩余 {human_size(info['freeBytes'])} 低于安全预留 {human_size(info['reserveBytes'])}，暂缓重试并触发云盘同步",
+                    free_bytes=info["freeBytes"],
+                    reserve_bytes=info["reserveBytes"],
+                    trigger_sync=True,
+                )
+                return {
+                    "queued": 0,
+                    "diskFull": True,
+                    "error": "磁盘剩余空间不足，已暂停并触发云盘同步，空间恢复后可重试",
+                }
             if queued:
                 self.running = True
                 self.paused = False
                 if self.started_at is None:
                     self.started_at = time.time()
+            self._sync_round_summary_locked()
             self.mark_dirty()
-            return {"queued": queued}
+            return {"queued": queued, "diskFull": blocked_disk_full}
 
     def retry_account(self, user: str, item_id: int | None = None) -> dict:
+        info = self._get_disk_usage_info()
         with self.lock:
             item = self._find_item(int(item_id)) if item_id is not None else None
             if item is None:
@@ -3346,8 +4244,20 @@ class AppState:
             if pending:
                 result = self.retry_failures([failure["id"] for failure in pending])
                 if not result.get("queued"):
-                    return {"ok": False, "error": "失败项已达上限或不可重试"}
+                    return {
+                        "ok": False,
+                        "diskFull": bool(result.get("diskFull")),
+                        "error": result.get("error") or "失败项已达上限或不可重试",
+                    }
                 return result
+            if self.disk_paused or info.get("lowSpace"):
+                self._enter_disk_full_pause_locked(
+                    reason=f"磁盘剩余 {human_size(info['freeBytes'])} 低于安全预留 {human_size(info['reserveBytes'])}",
+                    free_bytes=info["freeBytes"],
+                    reserve_bytes=info["reserveBytes"],
+                    trigger_sync=True,
+                )
+                return {"ok": False, "diskFull": True, "error": "磁盘空间不足，已暂停等待释放"}
             if not self.running:
                 self.round += 1
                 self.round_stats = {"ok": 0, "failed": 0, "files": 0, "skipped": 0}
@@ -3373,10 +4283,11 @@ class AppState:
             ]
             for item in self.queue:
                 item["failedCount"] = len(self._pending_for(item["id"]))
+            self._sync_round_summary_locked()
             self.mark_dirty()
 
     def _finish_round(self) -> None:
-        if self.paused:
+        if self.paused or self.disk_paused:
             return
         if self.started_at:
             self.elapsed_base += int((time.time() - self.started_at) * 1000)
@@ -3387,8 +4298,7 @@ class AppState:
         ]
         retryable = [
             failure for failure in pending
-            if failure.get("reason") != "notfound"
-            and failure.get("tries", 1) < self.settings["maxRetries"]
+            if is_failure_retryable(failure, self.settings["maxRetries"])
         ]
         self.round_summary = {
             "round": self.round,
@@ -4289,7 +5199,14 @@ class AppState:
                 progress_cb=_on_reconcile_progress,
             )
             quota = self._fetch_drive_quota(remote_name, rclone_bin) if self.cloud_quota is None else self.cloud_quota
-            summary = xdl.media_summary()
+            try:
+                summary = xdl.media_summary()
+            except Exception:
+                summary = {
+                    "media": self.store_summary.get("media", 0),
+                    "tweets": self.store_summary.get("tweets", 0),
+                    "bytes": self.store_summary.get("bytes", 0),
+                }
             with self.lock:
                 self.store_summary.update({
                     "media": summary["media"],
@@ -4373,11 +5290,12 @@ class AppState:
         output_root = Path(self.settings["output"]).resolve()
         delete_local = bool(self.settings.get("cloudSyncDeleteLocal", True))
         if delete_local:
-            try:
-                if output_root.exists() and shutil.disk_usage(str(output_root)).free < CLOUD_FREE_SPACE_FLOOR_BYTES:
-                    return True
-            except OSError:
-                pass
+            info = self._get_disk_usage_info()
+            if info.get("available") and (
+                info.get("lowSpace")
+                or info.get("freeBytes", 0) < (info.get("reserveBytes", 0) + STAGE_SYNC_WARNING_HEADROOM_BYTES)
+            ):
+                return True
         active_users = {it["user"] for it in self.queue if it.get("status") == "active"}
         flat = self.settings.get("layout") == "flat"
         pending_count, pending_bytes = self._pending_local_stats(output_root, active_users, flat)
@@ -4385,6 +5303,106 @@ class AppState:
             pending_bytes >= CLOUD_BATCH_BYTES_THRESHOLD
             or pending_count >= CLOUD_BATCH_FILES_THRESHOLD
         )
+
+    def _trigger_disk_pressure_sync_locked(self, *, force: bool = False) -> None:
+        """Trigger immediate stage-sync under disk pressure to upload completed files and free space."""
+        if not self.settings.get("cloudSyncEnabled"):
+            return
+        if self.cloud_syncing or self._stage_sync_dispatch_active or self._cloud_dispatch_active:
+            return
+        now_mono = time.monotonic()
+        if not force and (now_mono - self._last_disk_sync_trigger_mono) < 15.0:
+            return
+        output_root = Path(self.settings["output"]).resolve()
+        flat = self.settings.get("layout") == "flat"
+        has_stageable = bool(self.collect_stageable_files(output_root, flat=flat, min_age_sec=1.0))
+        if not has_stageable and not self._pending_cloud_users:
+            return
+        self._last_disk_sync_trigger_mono = now_mono
+        self._dispatch_stage_sync_locked(min_age_sec=1.0 if force else STAGE_FILE_MIN_AGE_SEC, trigger="disk_pressure")
+
+    def _dispatch_stage_sync_locked(self, *, min_age_sec: float = STAGE_FILE_MIN_AGE_SEC, trigger: str = "stage") -> None:
+        """Start background stage-sync of completed files even while accounts remain active."""
+        if self._stage_sync_dispatch_active or self.cloud_syncing:
+            return
+        self._stage_sync_dispatch_active = True
+
+        def _worker() -> None:
+            try:
+                self.stage_sync_completed_files(trigger=trigger, min_age_sec=min_age_sec)
+            except Exception:
+                traceback.print_exc()
+            finally:
+                with self.lock:
+                    self._stage_sync_dispatch_active = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @staticmethod
+    def collect_stageable_files(
+        output_root: Path,
+        *,
+        flat: bool,
+        min_age_sec: float = STAGE_FILE_MIN_AGE_SEC,
+        users: set[str] | None = None,
+        now: float | None = None,
+    ) -> list[dict]:
+        """Collect completed, stable local media files safe for live stage-sync.
+
+        Strictly excludes .part/.tmp files, files with a sibling .part/.tmp,
+        zero-byte files, recently modified files (< min_age_sec), and files whose
+        size or mtime changes during inspection.
+        """
+        if not output_root.is_dir():
+            return []
+        now_ts = time.time() if now is None else float(now)
+        users_lower = {u.lstrip("@").lower() for u in users if u} if users else None
+        results: list[dict] = []
+        try:
+            candidates = list(output_root.rglob("*"))
+        except OSError:
+            return []
+        for path in candidates:
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                fname = path.name
+                low_name = fname.lower()
+                if fname.startswith("."):
+                    continue
+                if path.suffix.lower() in {".part", ".tmp"} or low_name.endswith((".part", ".tmp")):
+                    continue
+                if (path.parent / f"{fname}.part").exists() or (path.parent / f"{fname}.tmp").exists():
+                    continue
+                rel_parts = path.relative_to(output_root).parts
+                if flat:
+                    parsed_p = xdl.parse_media_name(fname)
+                    u_key = parsed_p["user"] if parsed_p else ""
+                else:
+                    u_key = rel_parts[0] if len(rel_parts) >= 2 and USER_RE.fullmatch(rel_parts[0]) else ""
+                if users_lower is not None and u_key.lower() not in users_lower:
+                    continue
+                st1 = path.stat()
+                if st1.st_size <= 0:
+                    continue
+                if min_age_sec > 0 and (now_ts - st1.st_mtime) < min_age_sec:
+                    continue
+                st2 = path.stat()
+                if (st2.st_size, st2.st_mtime_ns) != (st1.st_size, st1.st_mtime_ns):
+                    continue
+                rel_root = path.relative_to(output_root).as_posix()
+                results.append({
+                    "path": path,
+                    "user": u_key,
+                    "filename": fname,
+                    "relSrc": rel_root,
+                    "relRoot": rel_root,
+                    "size": int(st2.st_size),
+                    "mtimeNs": int(st2.st_mtime_ns),
+                })
+            except (OSError, ValueError):
+                continue
+        return results
 
     def _dispatch_pending_cloud_sync_locked(self) -> None:
         """Start the background batch cloud-sync worker if not already active."""
@@ -5004,22 +6022,24 @@ class AppState:
                 pass
 
             try:
-                thumb_ready = 0
-                for u_key, u_paths in files_by_user.items():
-                    if self._cloud_sync_cancel_event.is_set():
-                        break
-                    thumb_ready += xdl.ensure_thumbs_for_paths(
-                        u_paths,
-                        username=u_key or None,
-                        progress_cb=lambda done_t, total_t, fname_t: self._update_cloud_progress(
-                            phase="thumbs",
-                            phaseLabel=f"预处理缩略图 {done_t}/{total_t}" + (f" · {fname_t}" if fname_t else ""),
-                            thumbsDone=done_t,
-                            thumbsTotal=total_t,
-                        ),
-                    )
-                if thumb_ready:
-                    self.add_log("info", f"[thumbs] 已就绪 {thumb_ready} 个待同步媒体本地微缩略图", user=user)
+                disk_now = self._get_disk_usage_info()
+                if not disk_now.get("lowSpace"):
+                    thumb_ready = 0
+                    for u_key, u_paths in files_by_user.items():
+                        if self._cloud_sync_cancel_event.is_set():
+                            break
+                        thumb_ready += xdl.ensure_thumbs_for_paths(
+                            u_paths,
+                            username=u_key or None,
+                            progress_cb=lambda done_t, total_t, fname_t: self._update_cloud_progress(
+                                phase="thumbs",
+                                phaseLabel=f"预处理缩略图 {done_t}/{total_t}" + (f" · {fname_t}" if fname_t else ""),
+                                thumbsDone=done_t,
+                                thumbsTotal=total_t,
+                            ),
+                        )
+                    if thumb_ready:
+                        self.add_log("info", f"[thumbs] 已就绪 {thumb_ready} 个待同步媒体本地微缩略图", user=user)
             except Exception as exc:
                 self.add_log("warn", f"[thumbs] 同步前生成微缩略图异常: {exc}", user=user)
 
@@ -5406,7 +6426,14 @@ class AppState:
                 )
                 log_lvl = "error"
 
-            summary = xdl.media_summary()
+            try:
+                summary = xdl.media_summary()
+            except Exception:
+                summary = {
+                    "media": self.store_summary.get("media", 0),
+                    "tweets": self.store_summary.get("tweets", 0),
+                    "bytes": self.store_summary.get("bytes", 0),
+                }
             with self.lock:
                 self._resolve_cloud_sync_failures_locked(resolved_keys)
                 self._record_cloud_sync_failures_locked(failed_records, target)
@@ -5463,6 +6490,8 @@ class AppState:
                 self.cloud_sync_progress = self._idle_cloud_progress()
             self.mark_dirty()
             self.cloud_sync_lock.release()
+            if self.disk_paused and not self.stop.is_set():
+                self._check_disk_backpressure(force=True)
             if not self.stop.is_set():
                 with self.lock:
                     if (
@@ -5475,6 +6504,414 @@ class AppState:
                         )
                         if not has_more or self._should_flush_mid_round_locked():
                             self._dispatch_pending_cloud_sync_locked()
+
+    def stage_sync_completed_files(
+        self,
+        *,
+        trigger: str = "stage",
+        min_age_sec: float = STAGE_FILE_MIN_AGE_SEC,
+        users: set[str] | None = None,
+        _lock_held: bool = False,
+    ) -> dict:
+        """Safely copy completed local files (including from active dirs) to cloud, verify, and optionally delete.
+
+        Never touches .part/.tmp or unstable files, uses rclone copy + Drive reconciliation
+        verification before deleting any local file, and triggers auto-resume when disk frees up.
+        """
+        if not _lock_held:
+            if not self.cloud_sync_lock.acquire(blocking=False):
+                return {"ok": False, "busy": True, "error": "云盘同步正在进行中，请稍候"}
+
+        self.cloud_syncing = True
+        self._cloud_sync_cancel_event.clear()
+        sync_started_at = time.time()
+        files_from_tmp: Path | None = None
+        try:
+            rclone_bin = shutil.which("rclone")
+            if not rclone_bin:
+                return {"ok": False, "error": "服务器未安装 rclone"}
+
+            need_probe = (
+                not self._rclone_info.get("configured")
+                or self._rclone_conf_mtime() != self._rclone_conf_mtime_ns
+            )
+            rc = self.probe_rclone(force=need_probe)
+            with self.lock:
+                target = sanitize_cloud_target(self.settings.get("cloudSyncTarget"))
+                delete_local = bool(self.settings.get("cloudSyncDeleteLocal", True))
+                flat = self.settings.get("layout") == "flat"
+                output_root = Path(self.settings["output"]).resolve()
+
+            remote_name = target.split(":", 1)[0]
+            if remote_name not in rc.get("remotes", []):
+                return {"ok": False, "unconfigured": True, "error": f"远端 '{remote_name}' 尚未授权"}
+
+            file_records = self.collect_stageable_files(
+                output_root,
+                flat=flat,
+                min_age_sec=min_age_sec,
+                users=users,
+            )
+            if not file_records:
+                return {"ok": True, "uploaded": 0, "verified": 0, "deleted": 0, "message": "暂无可阶段同步的已完成文件"}
+
+            total_files = len(file_records)
+            total_bytes = sum(rec["size"] for rec in file_records)
+            self._reset_cloud_progress(
+                mode="stage",
+                phase="uploading",
+                phase_label=f"阶段同步已完成文件 (0/{total_files})",
+                target=target,
+                scope="阶段释放同步" if trigger == "disk_pressure" else "边下边传",
+            )
+            self.mark_dirty()
+
+            try:
+                xdl.register_media_files([rec["path"] for rec in file_records])
+            except Exception as exc:
+                if not is_disk_full_error(exc):
+                    self.add_log("warn", f"[cloud-sync] 阶段登记媒体档案异常: {exc}")
+
+            disk_now = self._get_disk_usage_info()
+            if not disk_now.get("lowSpace"):
+                try:
+                    by_user: dict[str, list[Path]] = {}
+                    for rec in file_records:
+                        by_user.setdefault(rec["user"], []).append(rec["path"])
+                    for u_key, u_paths in by_user.items():
+                        xdl.ensure_thumbs_for_paths(u_paths, username=u_key or None)
+                except Exception:
+                    pass
+
+            remote_meta = self._get_rclone_remote_meta(remote_name)
+            is_drive = remote_meta["is_drive"]
+            if not is_drive and not RCLONE_CONFIG_FILE.is_file():
+                is_drive = bool(self._read_gdrive_access_token(remote_name, rclone_bin, force_refresh=False))
+
+            drive_root_override = ""
+            if is_drive and not remote_meta["root_folder_id"] and ":" in target and target.split(":", 1)[1].strip("/"):
+                with self.lock:
+                    if self.cloud_folder_url and self.cloud_folder_target == target:
+                        drive_root_override = _extract_drive_folder_id(self.cloud_folder_url)
+                if not drive_root_override:
+                    try:
+                        drive_root_override = self._resolve_drive_root_folder_id(
+                            remote_name, rclone_bin, target, _allow_rclone_fallback=False
+                        )
+                    except Exception:
+                        drive_root_override = ""
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                prefix="xdl_stage_",
+                suffix=".txt",
+                delete=False,
+            ) as tf:
+                tf.write("\n".join(rec["relRoot"] for rec in file_records) + "\n")
+                files_from_tmp = Path(tf.name)
+
+            remote_dest = target.rstrip("/")
+            rclone_env = self._build_rclone_env()
+            succeeded_relpaths: set[str] = set()
+            per_file_errors: dict[str, str] = {}
+            general_errors: list[str] = []
+
+            def _norm_rel(raw_obj: str) -> str:
+                return str(raw_obj or "").replace("\\", "/").strip().lstrip("/")
+
+            def _run_copy(root_override_id: str) -> tuple[int, list[str], bool]:
+                succeeded_relpaths.clear()
+                per_file_errors.clear()
+                general_errors.clear()
+                cmd, used_override = self._build_rclone_sync_cmd(
+                    rclone_bin,
+                    "copy",
+                    output_root,
+                    remote_dest,
+                    target,
+                    flat=flat,
+                    delete_local=delete_local,
+                    user_filter=None,
+                    is_drive=is_drive,
+                    drive_root_folder_id=root_override_id,
+                    files_from=files_from_tmp,
+                    no_traverse=(total_files <= 30),
+                )
+                captured_lines: list[str] = []
+                popen_kwargs: dict = {
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.STDOUT,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "bufsize": 1,
+                }
+                if rclone_env is not None:
+                    popen_kwargs["env"] = rclone_env
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+                with self.lock:
+                    self._cloud_sync_proc = proc
+                try:
+                    if proc.stdout:
+                        for line in proc.stdout:
+                            cleaned = clean_line(line)
+                            if not cleaned:
+                                continue
+                            captured_lines.append(cleaned)
+                            if len(captured_lines) > 200:
+                                captured_lines = captured_lines[-120:]
+                            ev = self._parse_rclone_log_line(cleaned)
+                            kind = ev.get("kind")
+                            if kind == "file_ok":
+                                rel_obj = _norm_rel(ev.get("object") or "")
+                                if rel_obj:
+                                    succeeded_relpaths.add(rel_obj)
+                                    per_file_errors.pop(rel_obj, None)
+                                    per_file_errors.pop(Path(rel_obj).name, None)
+                            elif kind == "error":
+                                msg = str(ev.get("msg") or cleaned)
+                                rel_obj = _norm_rel(ev.get("object") or "")
+                                if rel_obj:
+                                    per_file_errors[rel_obj] = msg
+                                else:
+                                    general_errors.append(msg)
+                            elif kind == "stats":
+                                st = ev["stats"]
+                                cur_bytes = int(st.get("bytes") or 0)
+                                st_total_bytes = max(total_bytes, int(st.get("totalBytes") or 0))
+                                tr_done = int(st.get("transfers") or 0)
+                                tr_total = max(total_files, int(st.get("totalTransfers") or 0))
+                                pct = (
+                                    round(min(100.0, (cur_bytes / st_total_bytes) * 100.0), 1)
+                                    if st_total_bytes > 0
+                                    else 0.0
+                                )
+                                self._update_cloud_progress(
+                                    phase="uploading",
+                                    phaseLabel=f"阶段同步 {tr_done}/{tr_total} · {pct}%",
+                                    doneFiles=tr_done,
+                                    totalFiles=tr_total,
+                                    bytes=cur_bytes,
+                                    totalBytes=st_total_bytes,
+                                    percent=pct,
+                                    speedBps=float(st.get("speed") or 0.0),
+                                )
+                    return proc.wait(), captured_lines, used_override
+                finally:
+                    with self.lock:
+                        if self._cloud_sync_proc is proc:
+                            self._cloud_sync_proc = None
+
+            self.add_log(
+                "info",
+                f"[cloud-sync] 开始阶段性上传 {total_files} 个已完成文件（{human_size(total_bytes)}，严格跳过 .part/.tmp）",
+            )
+            rc_code, lines, used_root_override = _run_copy(drive_root_override)
+            cancelled = self._cloud_sync_cancel_event.is_set()
+            if rc_code != 0 and used_root_override and not cancelled:
+                joined_err = "\n".join(lines).lower()
+                if "not found" in joined_err or "404" in joined_err:
+                    with self.lock:
+                        self.cloud_folder_url = ""
+                        self.cloud_folder_target = ""
+                    rc_code, lines, used_root_override = _run_copy("")
+                    cancelled = self._cloud_sync_cancel_event.is_set()
+
+            succeeded_records: list[dict] = []
+            failed_records: list[dict] = []
+            fallback_err = (
+                general_errors[-1]
+                if general_errors
+                else (clean_line(lines[-1]) if lines else f"rclone 退出码 {rc_code}")
+            )
+            for rec in file_records:
+                rel_root = rec["relRoot"]
+                fname = rec["filename"]
+                p = rec["path"]
+                err_for_file = per_file_errors.get(rel_root) or per_file_errors.get(fname)
+                in_succeeded = rel_root in succeeded_relpaths or fname in succeeded_relpaths
+                if err_for_file and not in_succeeded:
+                    failed_records.append({
+                        "user": rec["user"],
+                        "filename": fname,
+                        "relPath": rel_root,
+                        "localPath": str(p),
+                        "localExists": p.is_file(),
+                        "size": rec["size"],
+                        "error": err_for_file,
+                    })
+                elif in_succeeded or (rc_code == 0 and not err_for_file and not cancelled):
+                    succeeded_records.append(rec)
+                elif rc_code != 0 and not cancelled:
+                    failed_records.append({
+                        "user": rec["user"],
+                        "filename": fname,
+                        "relPath": rel_root,
+                        "localPath": str(p),
+                        "localExists": p.is_file(),
+                        "size": rec["size"],
+                        "error": err_for_file or fallback_err,
+                    })
+
+            entries: list[dict] = []
+            updated = 0
+            if succeeded_records:
+                reconcile_expected: dict[str, set[str]] = {}
+                for rec in succeeded_records:
+                    reconcile_expected.setdefault("" if flat else rec["user"], set()).add(rec["filename"])
+                self._update_cloud_progress(
+                    phase="reconciling",
+                    phaseLabel=f"核对 {len(succeeded_records)} 个阶段上传文件…",
+                    doneFiles=len(succeeded_records),
+                )
+                try:
+                    entries, updated = self._reconcile_cloud_index(
+                        rclone_bin,
+                        target,
+                        output_root,
+                        remote_dest=remote_dest,
+                        expected_files_by_user=reconcile_expected,
+                    )
+                except Exception as exc:
+                    self.add_log("warn", f"[cloud-sync] 阶段上传核对失败（保留本地文件不删除）: {exc}")
+
+            verified_map: dict[tuple[str, str], dict] = {}
+            verified_by_name: dict[str, dict] = {}
+            for entry in entries:
+                fname = str(entry.get("filename") or "").strip()
+                uname = str(entry.get("username") or "").strip().lower()
+                if not fname:
+                    continue
+                if not (entry.get("cloudFileId") or entry.get("cloudUrl") or entry.get("cloudRemote")):
+                    continue
+                verified_map[(uname, fname)] = entry
+                verified_by_name.setdefault(fname, entry)
+
+            verified_records: list[dict] = []
+            deleted_count = 0
+            freed_bytes = 0
+            for rec in succeeded_records:
+                ventry = verified_map.get((rec["user"].lower(), rec["filename"]))
+                if ventry is None and flat and not rec["user"]:
+                    ventry = verified_by_name.get(rec["filename"])
+                if ventry is None:
+                    continue
+                vsize = int(ventry.get("size") or 0)
+                if vsize > 0 and vsize != rec["size"]:
+                    continue
+                verified_records.append(rec)
+                if delete_local:
+                    p = rec["path"]
+                    try:
+                        if not p.is_file() or p.suffix.lower() in {".part", ".tmp"}:
+                            continue
+                        if (p.parent / f"{p.name}.part").exists() or (p.parent / f"{p.name}.tmp").exists():
+                            continue
+                        st_now = p.stat()
+                        if (st_now.st_size, st_now.st_mtime_ns) != (rec["size"], rec["mtimeNs"]):
+                            continue
+                        p.unlink()
+                        deleted_count += 1
+                        freed_bytes += rec["size"]
+                        try:
+                            xdl.mark_media_local_deleted(
+                                username=rec["user"] or None,
+                                filename=rec["filename"],
+                                remove_if_unsynced=False,
+                            )
+                        except Exception:
+                            pass
+                    except OSError:
+                        pass
+
+            uploaded_count = len(succeeded_records)
+            verified_count = len(verified_records)
+            duration_sec = max(0.1, time.time() - sync_started_at)
+            resolved_keys = {
+                (str(rec["user"] or "").lower(), rec["filename"])
+                for rec in verified_records
+            }
+            try:
+                summary = xdl.media_summary()
+            except Exception:
+                summary = {
+                    "media": self.store_summary.get("media", 0),
+                    "tweets": self.store_summary.get("tweets", 0),
+                    "bytes": self.store_summary.get("bytes", 0),
+                }
+            with self.lock:
+                if verified_records:
+                    by_user_cnt: dict[str, int] = {}
+                    for rec in verified_records:
+                        if rec["user"]:
+                            by_user_cnt[rec["user"].lower()] = by_user_cnt.get(rec["user"].lower(), 0) + 1
+                    for item in self.queue:
+                        if item.get("status") == "active":
+                            cnt = by_user_cnt.get(item["user"].lower(), 0)
+                            if cnt:
+                                item["_stageSyncedCount"] = int(item.get("_stageSyncedCount") or 0) + cnt
+                    if delete_local:
+                        for u_key_low in by_user_cnt:
+                            u_display = next(
+                                (u for u in self._pending_cloud_users if u.lower() == u_key_low),
+                                None,
+                            )
+                            if u_display and count_user_files(output_root, u_display, flat) == 0:
+                                self._pending_cloud_users.discard(u_display)
+                self._resolve_cloud_sync_failures_locked(resolved_keys)
+                self._record_cloud_sync_failures_locked(failed_records, target)
+                self.store_summary.update({
+                    "media": summary["media"],
+                    "tweets": summary["tweets"],
+                    "bytes": summary["bytes"],
+                })
+                self._refresh_item_counts_locked()
+                status = (
+                    "cancelled"
+                    if cancelled
+                    else ("ok" if rc_code == 0 and not failed_records else ("partial" if uploaded_count > 0 else "error"))
+                )
+                summary_text = (
+                    f"阶段同步 {uploaded_count} 个文件，云端核对确认 {verified_count} 个"
+                    + (f"，已释放本地 {deleted_count} 个（{human_size(freed_bytes)}）" if delete_local else "（保留本地）")
+                )
+                self.cloud_last_sync = {
+                    "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "status": status,
+                    "summary": summary_text,
+                    "files": verified_count,
+                    "uploaded": uploaded_count,
+                    "failed": len(failed_records),
+                    "updated": updated,
+                    "durationSec": round(duration_sec, 1),
+                    "error": failed_records[0]["error"] if failed_records else (None if rc_code == 0 else fallback_err),
+                }
+                self.add_log("ok" if status == "ok" else "warn", f"[cloud-sync] {summary_text}")
+                self.mark_dirty()
+
+            return {
+                "ok": status == "ok",
+                "uploaded": uploaded_count,
+                "verified": verified_count,
+                "deleted": deleted_count,
+                "freedBytes": freed_bytes,
+                "failed": len(failed_records),
+            }
+        finally:
+            if files_from_tmp is not None:
+                try:
+                    files_from_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.cloud_syncing = False
+            with self.lock:
+                self._cloud_sync_proc = None
+                self.cloud_sync_progress = self._idle_cloud_progress()
+            self.mark_dirty()
+            self.cloud_sync_lock.release()
+            if self.disk_paused and not self.stop.is_set():
+                self._check_disk_backpressure(force=True)
 
     def retry_cloud_sync_failures(
         self,
@@ -7047,6 +8484,10 @@ class Handler(SimpleHTTPRequestHandler):
             elif route == "/api/stop":
                 result = self.app.stop_all()
                 self._json({**result, "state": self.app.snapshot()})
+            elif route == "/api/disk/resume":
+                result = self.app.resume_from_disk_pause()
+                status = 200 if result.get("ok") else 409
+                self._json({**result, "state": self.app.snapshot()}, status=status)
             elif route == "/api/command":
                 result = self.app.execute_command(payload.get("command") or "")
                 status = 200 if result.get("ok") else 400
@@ -7437,6 +8878,84 @@ def _run_set_auth_cli(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_retry_failure_cli(args: argparse.Namespace) -> int:
+    fid = int(args.retry_failure)
+    timeout_sec = max(10, int(getattr(args, "timeout", 180) or 180))
+    xdl.ensure_download_store()
+    health = xdl.check_sqlite_health()
+    if not health.get("ok", True):
+        print(json.dumps({"ok": False, "error": "sqlite_integrity_failed", "health": health}, ensure_ascii=False))
+        return 1
+    cloud_mode = bool(args.cloud or CLOUD_MODE_ENV)
+    app = AppState(
+        Path(args.state_file),
+        cloud_mode=cloud_mode,
+        require_auth=False,
+        start_background=False,
+    )
+    info = app._get_disk_usage_info()
+    if info.get("lowSpace"):
+        app.save()
+        print(json.dumps({"ok": False, "error": "disk_low_space", "freeBytes": info.get("freeBytes", 0)}, ensure_ascii=False))
+        return 1
+
+    with app.lock:
+        target_f = app._find_failure(fid)
+        target_user = target_f.get("user") if target_f else None
+        owner_id = target_f.get("ownerId") if target_f else None
+    if target_f is None:
+        app.save()
+        print(json.dumps({"ok": False, "error": f"failure {fid} not found"}, ensure_ascii=False))
+        return 1
+
+    orig_auto_retry = bool(app.settings.get("autoRetry"))
+    with app.lock:
+        app.settings["autoRetry"] = False
+    try:
+        res = app.retry_failures([fid])
+        if not res.get("queued"):
+            print(json.dumps({"ok": False, "failureId": fid, "retryResult": res}, ensure_ascii=False))
+            return 1
+
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            app._scheduler_tick()
+            with app.lock:
+                item = app._find_item(owner_id) if owner_id is not None else None
+                done_item = item is None or item.get("status") not in {"active", "waiting"}
+            if done_item and not app.cloud_syncing and not app._cloud_dispatch_active:
+                break
+            time.sleep(0.4)
+
+        with app.lock:
+            pending_user = target_user if (target_user and target_user.lstrip("@") in app._pending_cloud_users) else None
+        if pending_user and app.settings.get("cloudSyncEnabled"):
+            app.sync_to_cloud(user=pending_user.lstrip("@"), trigger="auto")
+    finally:
+        with app.lock:
+            app.settings["autoRetry"] = orig_auto_retry
+        app.save()
+    with app.lock:
+        f_after = app._find_failure(fid)
+        item_after = app._find_item(owner_id) if owner_id is not None else None
+        pending_cnt = sum(1 for f in app.failures if f.get("status") in {"failed", "queued"})
+        done_cnt = sum(1 for f in app.failures if f.get("status") == "done")
+    out_info = app._get_disk_usage_info()
+    payload = {
+        "ok": bool(f_after and f_after.get("status") == "done"),
+        "failureId": fid,
+        "user": target_user,
+        "itemStatus": item_after.get("status") if item_after else None,
+        "failureStatus": f_after.get("status") if f_after else None,
+        "failureReason": f_after.get("reason") if f_after else None,
+        "pendingFailures": pending_cnt,
+        "recoveredFailures": done_cnt,
+        "freeBytes": out_info.get("freeBytes", 0),
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if payload["ok"] else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="XDL Web & Desktop App")
     parser.add_argument("--web", action="store_true", help="以网页应用模式启动（默认）")
@@ -7446,6 +8965,8 @@ def main() -> int:
     parser.add_argument("--require-auth", action="store_true", help="强制开启网页登录鉴权")
     parser.add_argument("--set-auth", action="store_true", help="设置或重置管理员登录用户名与密码后退出")
     parser.add_argument("--backfill-thumbs", action="store_true", help="为已有媒体（含云端文件）补全本地微缩略图后退出")
+    parser.add_argument("--retry-failure", type=int, default=0, help="按失败 ID 执行单条恢复重试并退出")
+    parser.add_argument("--timeout", type=int, default=180, help="配合 --retry-failure 使用：超时秒数")
     parser.add_argument("--username", default="", help="配合 --set-auth 使用：指定用户名")
     parser.add_argument("--username-file", default="", help="配合 --set-auth 使用：从文件读取用户名")
     parser.add_argument("--password-file", default="", help="配合 --set-auth 使用：从文件读取密码")
@@ -7460,6 +8981,9 @@ def main() -> int:
 
     if args.set_auth:
         return _run_set_auth_cli(args)
+
+    if args.retry_failure > 0:
+        return _run_retry_failure_cli(args)
 
     if args.backfill_thumbs:
         xdl.ensure_download_store()

@@ -22,6 +22,8 @@ const DEFAULTS = {
   cloudSyncDeleteLocal: true,
   cloudSyncTarget: "gdrive:X_Download",
   cloudSyncProfile: "balanced",
+  diskReserveGb: 3,
+  diskReservePercent: 10,
 };
 
 const MEDIA_PAGE_SIZE = 240;
@@ -43,6 +45,10 @@ const REASONS = {
   network: { label: "网络中断", hint: "网络异常，检查连通性后重试", retryable: true },
   forbidden: { label: "权限受限", hint: "账号受年龄或隐私限制，需更新 Cookie", retryable: true },
   notfound: { label: "文件已删除", hint: "源文件已不存在，重试无效", retryable: false },
+  disk_full: { label: "磁盘空间不足", hint: "本地磁盘空间不足，云盘同步释放空间后可重试（不消耗重试次数）", retryable: true },
+  account_suspended: { label: "账号已停用", hint: "该 X 账号已被停用，重试无效", retryable: false },
+  account_not_found: { label: "账号不存在或不可见", hint: "该 X 账号不存在或已注销改名，重试无效", retryable: false },
+  config_error: { label: "本地配置错误", hint: "Cookie 文件缺失或本地路径配置异常，请检查设置后重试", retryable: true },
 };
 
 const STATUS_LABEL = {
@@ -51,6 +57,7 @@ const STATUS_LABEL = {
   done: "已完成",
   failed: "失败",
   paused: "已暂停",
+  paused_disk_full: "磁盘暂停",
 };
 
 const LOG_LVL_LABEL = {
@@ -125,6 +132,8 @@ const state = {
   selected: new Set(),
   running: false,
   paused: false,
+  diskPaused: false,
+  diskPauseReason: "",
   busy: false,
   elapsedBase: 0,
   round: 1,
@@ -192,6 +201,8 @@ const els = {
   setIncremental: $("set-incremental"),
   setStopAfterSkips: $("set-stop-after-skips"),
   setMaxRetries: $("set-max-retries"),
+  setDiskReserveGb: $("set-disk-reserve-gb"),
+  setDiskReservePct: $("set-disk-reserve-pct"),
   setAutoRetry: $("set-auto-retry"),
   setDurationEnabled: $("set-duration-enabled"),
   durMin: $("dur-min"),
@@ -390,8 +401,10 @@ function applyServerState(data) {
   state.queue = Array.isArray(data.queue) ? data.queue : [];
   state.failures = Array.isArray(data.failures) ? data.failures : [];
   state.round = Number(data.round) || 1;
-  state.running = Boolean(data.running) && !data.paused;
+  state.running = Boolean(data.running) && !data.paused && !data.diskPaused;
   state.paused = Boolean(data.paused);
+  state.diskPaused = Boolean(data.diskPaused);
+  state.diskPauseReason = String(data.diskPauseReason || "");
   state.busy = Boolean(data.busy);
   state.roundSummary = data.roundSummary || null;
   state.elapsedBase = Number(data.elapsedMs) || 0;
@@ -412,10 +425,13 @@ function applyServerState(data) {
   }
 
   state.selected = new Set([...state.selected].filter((id) => state.queue.some((item) => item.id === id)));
-  state.failedSelected = new Set([...state.failedSelected].filter((id) => state.failures.some((f) => f.id === id)));
+  state.failedSelected = new Set(
+    [...state.failedSelected].filter((id) => state.failures.some((f) => f.id === id && f.status !== "done"))
+  );
 
   render();
   renderEnvChips();
+  renderDiskBackpressureUI();
   renderCloudSyncUI();
   renderTrafficRing(state.env.traffic);
   renderSidebarStorage();
@@ -432,7 +448,7 @@ function applyServerState(data) {
 
   const syncing = Boolean(state.env?.cloudSync?.syncing);
   const thumbBackfilling = Boolean(state.env?.thumbs?.backfilling);
-  if (data.running || data.busy || syncing || thumbBackfilling || (data.paused && data.activeCount > 0)) startPolling();
+  if (data.running || data.busy || data.diskPaused || syncing || thumbBackfilling || (data.paused && data.activeCount > 0)) startPolling();
   else stopPolling();
 }
 
@@ -1559,7 +1575,7 @@ function visibleItems() {
   const query = state.search.trim().toLowerCase();
   const items = state.queue.filter((item) => {
     if (state.filter === "waiting") {
-      if (item.status !== "waiting" && item.status !== "paused") return false;
+      if (item.status !== "waiting" && item.status !== "paused" && item.status !== "paused_disk_full") return false;
     } else if (state.filter !== "all" && item.status !== state.filter) {
       return false;
     }
@@ -1616,8 +1632,8 @@ function rowHtml(item) {
   const checked = state.selected.has(item.id) ? "checked" : "";
   const pct = Math.round(item.progress || 0);
   const fillClass = item.status === "done" ? "done" : item.status === "failed" ? "failed" : "";
-  const statusText = item.status === "failed" && item.error
-    ? `<span class="st st-failed" title="${escapeHtml(item.error)}">失败</span>`
+  const statusText = (item.status === "failed" || item.status === "paused_disk_full") && item.error
+    ? `<span class="st st-${item.status}" title="${escapeHtml(item.error)}">${STATUS_LABEL[item.status] || item.status}</span>`
     : `<span class="st st-${item.status}">${STATUS_LABEL[item.status] || item.status}</span>`;
   const retryBtn = item.status === "failed"
     ? `<button class="iconbtn" data-act="retry" data-id="${item.id}" type="button" title="重试" aria-label="重试 ${escapeHtml(item.user)}">
@@ -1680,8 +1696,8 @@ function patchRow(row, item) {
   row.classList.toggle("is-active", item.status === "active");
 
   const statusCell = row.querySelector(".q-status");
-  const statusHtml = item.status === "failed" && item.error
-    ? `<span class="st st-failed" title="${escapeHtml(item.error)}">失败</span>`
+  const statusHtml = (item.status === "failed" || item.status === "paused_disk_full") && item.error
+    ? `<span class="st st-${item.status}" title="${escapeHtml(item.error)}">${STATUS_LABEL[item.status] || item.status}</span>`
     : `<span class="st st-${item.status}">${STATUS_LABEL[item.status] || item.status}</span>`;
   if (statusCell.innerHTML !== statusHtml) statusCell.innerHTML = statusHtml;
 
@@ -1715,7 +1731,7 @@ function render() {
 
   const counts = { all: state.queue.length, waiting: 0, active: 0, done: 0, failed: 0 };
   for (const item of state.queue) {
-    if (item.status === "paused") counts.waiting += 1;
+    if (item.status === "paused" || item.status === "paused_disk_full") counts.waiting += 1;
     else if (counts[item.status] !== undefined) counts[item.status] += 1;
   }
   $("c-all").textContent = counts.all;
@@ -1732,16 +1748,16 @@ function render() {
     $(id).textContent = state.sortKey === key ? (state.sortDir === 1 ? "▲" : "▼") : "";
   });
 
-  const startable = state.queue.some((item) => item.status === "waiting" || item.status === "paused");
+  const startable = state.queue.some((item) => item.status === "waiting" || item.status === "paused" || item.status === "paused_disk_full");
   els.btnStart.disabled = !state.running && !startable;
   els.btnStart.classList.toggle("primary", !state.running);
   els.btnStart.classList.toggle("ghost", state.running);
   els.btnStart.classList.toggle("btn-is-running", state.running);
-  els.btnStartLabel.textContent = state.running ? "暂停下载" : "开始下载";
+  els.btnStartLabel.textContent = state.running ? "暂停下载" : (state.diskPaused ? "恢复下载" : "开始下载");
   $("btn-start-icon").innerHTML = state.running
     ? '<path d="M9 5v14M15 5v14"/>'
     : '<path d="M8 5.5l11 6.5-11 6.5z"/>';
-  els.btnStopRun.disabled = !state.running && !state.busy && !state.paused;
+  els.btnStopRun.disabled = !state.running && !state.busy && !state.paused && !state.diskPaused;
 
   $("round-tag").textContent = `第 ${state.round} 轮`;
   $("log-live-dot").classList.toggle("hidden", !state.running && !state.env?.cloudSync?.syncing);
@@ -1801,6 +1817,7 @@ function retryableFailures() {
 
 function isExhausted(failure) {
   const info = REASONS[failure.reason] || REASONS.network;
+  if (failure.reason === "disk_full") return false;
   return !info.retryable || failure.tries >= state.settings.maxRetries;
 }
 
@@ -1810,16 +1827,18 @@ function renderRoundbar() {
     els.roundbar.classList.add("hidden");
     return;
   }
-  const clean = summary.failedFiles === 0;
+  const pendingCount = pendingFailures().length;
+  const retryableCount = retryableFailures().length;
+  const clean = pendingCount === 0;
   els.roundbar.classList.remove("hidden");
   els.roundbar.classList.toggle("is-clean", clean);
-  els.rbTitle.textContent = clean ? `第 ${summary.round} 轮结束，全部成功` : `第 ${summary.round} 轮结束，${summary.failedFiles} 项失败`;
+  els.rbTitle.textContent = clean ? `第 ${summary.round} 轮结束，全部成功` : `第 ${summary.round} 轮结束，${pendingCount} 项失败`;
   const parts = [`新增 ${summary.okFiles} 个`];
   if (Number(summary.skippedFiles) > 0) parts.push(`跳过 ${summary.skippedFiles} 个`);
   parts.push(`完成账号 ${summary.okAccounts}`);
   els.rbDetail.textContent = parts.join(" · ");
-  els.btnRoundRetry.disabled = summary.retryable === 0;
-  els.btnRoundRetryLabel.textContent = summary.retryable > 0 ? `重试 ${summary.retryable} 个` : "无重试项";
+  els.btnRoundRetry.disabled = retryableCount === 0;
+  els.btnRoundRetryLabel.textContent = retryableCount > 0 ? `重试 ${retryableCount} 个` : "无重试项";
   $("btn-round-review").classList.toggle("hidden", clean);
 }
 
@@ -1829,10 +1848,12 @@ function visibleFailures() {
     if (failure.status === "done") return false;
     if (state.failedFilter === "exhausted") {
       if (!isExhausted(failure)) return false;
+    } else if (state.failedFilter === "account_unavailable") {
+      if (failure.reason !== "account_suspended" && failure.reason !== "account_not_found" && failure.reason !== "notfound") return false;
     } else if (state.failedFilter !== "all" && failure.reason !== state.failedFilter) {
       return false;
     }
-    if (query && !failure.name.toLowerCase().includes(query) && !failure.user.toLowerCase().includes(query)) return false;
+    if (query && !failure.name.toLowerCase().includes(query) && !failure.user.toLowerCase().includes(query) && !String(failure.note || "").toLowerCase().includes(query)) return false;
     return true;
   });
   if (state.failedSortKey) {
@@ -1968,12 +1989,28 @@ function renderFailed() {
   els.failedCount.textContent = String(totalCombined);
   els.failedCount.classList.toggle("count-zero", totalCombined === 0);
 
-  const byReason = { all: pending.length, timeout: 0, network: 0, forbidden: 0, exhausted: 0 };
+  const byReason = {
+    all: pending.length,
+    disk_full: 0,
+    account_unavailable: 0,
+    config_error: 0,
+    timeout: 0,
+    network: 0,
+    forbidden: 0,
+    exhausted: 0,
+  };
   pending.forEach((f) => {
-    if (byReason[f.reason] !== undefined) byReason[f.reason] += 1;
+    if (f.reason === "account_suspended" || f.reason === "account_not_found" || f.reason === "notfound") {
+      byReason.account_unavailable += 1;
+    } else if (byReason[f.reason] !== undefined) {
+      byReason[f.reason] += 1;
+    }
     if (isExhausted(f)) byReason.exhausted += 1;
   });
   $("f-all").textContent = byReason.all;
+  if ($("f-disk_full")) $("f-disk_full").textContent = byReason.disk_full;
+  if ($("f-account_unavailable")) $("f-account_unavailable").textContent = byReason.account_unavailable;
+  if ($("f-config_error")) $("f-config_error").textContent = byReason.config_error;
   $("f-timeout").textContent = byReason.timeout;
   $("f-network").textContent = byReason.network;
   $("f-forbidden").textContent = byReason.forbidden;
@@ -2109,6 +2146,12 @@ function syncSettingsInputs() {
   if (document.activeElement !== els.setConcurrency) els.setConcurrency.value = s.concurrency ?? 2;
   els.setMediaOnly.checked = s.mediaOnly !== false;
   if (document.activeElement !== els.setMaxRetries) els.setMaxRetries.value = s.maxRetries ?? 3;
+  if (els.setDiskReserveGb && document.activeElement !== els.setDiskReserveGb) {
+    els.setDiskReserveGb.value = s.diskReserveGb ?? 3;
+  }
+  if (els.setDiskReservePct && document.activeElement !== els.setDiskReservePct) {
+    els.setDiskReservePct.value = s.diskReservePercent ?? 10;
+  }
   els.setAutoRetry.checked = Boolean(s.autoRetry);
 
   els.setCloudEnabled.checked = Boolean(s.cloudSyncEnabled);
@@ -2147,6 +2190,8 @@ function readSettingsFromInputs() {
     concurrency: clampInt(Number(els.setConcurrency.value), 1, 5, 2),
     mediaOnly: els.setMediaOnly.checked,
     maxRetries: clampInt(Number(els.setMaxRetries.value), 1, 5, 3),
+    diskReserveGb: els.setDiskReserveGb ? clampInt(Number(els.setDiskReserveGb.value), 3, 500, 3) : (state.settings.diskReserveGb ?? 3),
+    diskReservePercent: els.setDiskReservePct ? clampInt(Number(els.setDiskReservePct.value), 10, 50, 10) : (state.settings.diskReservePercent ?? 10),
     autoRetry: els.setAutoRetry.checked,
     incremental: els.setIncremental.checked,
     stopAfterSkips: clampInt(Number(els.setStopAfterSkips.value), 0, 500, 20),
@@ -2299,6 +2344,14 @@ function renderEnvChips() {
     if ($("storage-fill")) $("storage-fill").style.transform = `scaleX(${usedPct / 100})`;
     if ($("storage-detail-label")) $("storage-detail-label").textContent = st.outputDir || "/opt/X_Download/downloads";
   }
+  if ($("storage-usage-line")) {
+    const pBytes = Number(st.pendingUploadBytes || 0);
+    const pFiles = Number(st.pendingUploadFiles || 0);
+    const aBytes = Number(st.activeDownloadBytes || 0);
+    const aFiles = Number(st.activeDownloadFiles || 0);
+    const resBytes = Number(st.reserveBytes || 0);
+    $("storage-usage-line").textContent = `待上传 ${formatBytes(pBytes)} (${pFiles} 文件) · 下载中 ${formatBytes(aBytes)} (${aFiles} 文件)` + (resBytes > 0 ? ` · 预留 ${formatBytes(resBytes)}` : "");
+  }
 
   const store = env.store || {};
   if ($("store-badge")) $("store-badge").textContent = store.ready ? `${Number(store.media) || 0} 归档` : "扫描中…";
@@ -2326,6 +2379,56 @@ function renderEnvChips() {
   }
 
   if ($("server-url-text")) $("server-url-text").textContent = window.location.host || "XDL";
+}
+
+function renderDiskBackpressureUI() {
+  const st = state.env?.storage || {};
+  const cs = state.env?.cloudSync || {};
+  const freeBytes = Number(st.freeBytes || 0);
+  const totalBytes = Number(st.totalBytes || 0);
+  const reserveBytes = Number(st.reserveBytes || 0);
+  const pendingBytes = Number(st.pendingUploadBytes || 0);
+  const pendingFiles = Number(st.pendingUploadFiles || 0);
+  const activeBytes = Number(st.activeDownloadBytes || 0);
+  const activeFiles = Number(st.activeDownloadFiles || 0);
+  const partFiles = Number(st.activePartFiles || 0);
+
+  if ($("dm-free")) {
+    if (totalBytes > 0) {
+      const reserveTxt = reserveBytes > 0 ? ` · 预留 ${formatBytes(reserveBytes)}` : "";
+      $("dm-free").textContent = `${formatBytes(freeBytes)} / ${formatBytes(totalBytes)}${reserveTxt}`;
+    } else {
+      $("dm-free").textContent = "—";
+    }
+    $("dm-free").classList.toggle("is-low", Boolean(st.lowSpace || state.diskPaused));
+  }
+  if ($("dm-pending")) {
+    $("dm-pending").textContent = `${formatBytes(pendingBytes)} (${pendingFiles} 文件)`;
+  }
+  if ($("dm-active")) {
+    const partHint = partFiles > 0 ? ` · ${partFiles} .part` : "";
+    $("dm-active").textContent = `${formatBytes(activeBytes)} (${activeFiles} 文件${partHint})`;
+  }
+
+  const banner = $("disk-pause-banner");
+  if (banner) {
+    const show = Boolean(state.diskPaused || st.diskPaused);
+    banner.classList.toggle("hidden", !show);
+    if (show) {
+      const reason = state.diskPauseReason || st.diskPauseReason || "磁盘可用空间低于安全预留阈值";
+      if ($("dpb-title")) $("dpb-title").textContent = reason;
+      if ($("dpb-meta")) {
+        $("dpb-meta").textContent = totalBytes > 0
+          ? `剩余 ${formatBytes(freeBytes)} / 预留 ${formatBytes(reserveBytes)}`
+          : "";
+      }
+      if ($("dpb-sub")) {
+        const cond = st.autoResumeCondition || `剩余空间 ≥ ${formatBytes(Number(st.resumeBytes || reserveBytes))}`;
+        $("dpb-sub").textContent = `自动恢复条件：${cond}（已保留 .part 断点，不消耗重试次数）`;
+      }
+      if ($("btn-dpb-sync")) $("btn-dpb-sync").disabled = Boolean(cs.syncing);
+    }
+  }
 }
 
 function renderCloudSyncUI() {
@@ -2504,7 +2607,7 @@ function refreshDrawer(item) {
   const statusValue = body.querySelector("[data-drawer-status]");
   const progressValue = body.querySelector("[data-drawer-progress]");
   const countsValue = body.querySelector("[data-drawer-counts]");
-  if (statusValue) statusValue.textContent = item.status === "failed" && item.error ? `失败 · ${item.error}` : (STATUS_LABEL[item.status] || item.status);
+  if (statusValue) statusValue.textContent = (item.status === "failed" || item.status === "paused_disk_full") && item.error ? `${STATUS_LABEL[item.status] || item.status} · ${item.error}` : (STATUS_LABEL[item.status] || item.status);
   if (progressValue) progressValue.textContent = `${Math.round(item.progress || 0)}%`;
   if (countsValue) countsValue.textContent = drawerCountText(item);
 }
@@ -2514,7 +2617,7 @@ function renderDrawer(item) {
   const url = (isTweet && item.targetUrl)
     ? item.targetUrl
     : `https://x.com/${item.user}${state.settings.mediaOnly ? "/media" : ""}`;
-  const statusLine = item.status === "failed" && item.error ? `失败 · ${escapeHtml(item.error)}` : (STATUS_LABEL[item.status] || item.status);
+  const statusLine = (item.status === "failed" || item.status === "paused_disk_full") && item.error ? `${STATUS_LABEL[item.status] || item.status} · ${escapeHtml(item.error)}` : (STATUS_LABEL[item.status] || item.status);
   const media = drawerHistoryOpen ? ((drawerHistory && drawerHistory.history) || []) : (Array.isArray(item.recentMedia) ? item.recentMedia : []);
   const filt = item.filterSummary || describeFilter(state.settings) || "不限";
   const scopeRow = isTweet ? `<dt>任务范围</dt><dd>单条推文${item.tweetId ? ` (${escapeHtml(item.tweetId)})` : ""}</dd>` : "";
@@ -3364,6 +3467,25 @@ function bindEvents() {
 
   els.btnStart.addEventListener("click", () => (state.running ? pauseRun() : startRun()));
   els.btnStopRun.addEventListener("click", stopRun);
+  $("btn-dpb-sync")?.addEventListener("click", async () => {
+    const res = await postState("/api/cloud-sync/run", {});
+    if (res) {
+      startPolling();
+      toast("已触发云盘同步释放本地空间…", "ok");
+    }
+  });
+  $("btn-dpb-resume")?.addEventListener("click", async () => {
+    try {
+      const res = await api("/api/disk/resume", {});
+      if (res?.state) applyServerState(res.state);
+      startPolling();
+      toast(res?.resumed ? "磁盘空间充足，已恢复队列" : (res?.error || "已触发检查"), res?.resumed ? "ok" : "warn");
+    } catch (error) {
+      toast(error.message || "空间仍低于安全阈值，已触发云盘同步", "warn");
+      await refreshFromServer();
+      startPolling();
+    }
+  });
   $("btn-retry-all").addEventListener("click", () => {
     const r = retryableFailures();
     if (!r.length) { toast("没有可重试的失败文件", "warn"); return; }
@@ -3666,9 +3788,10 @@ function bindEvents() {
   [
     els.setOutput, els.setCookies, els.setCookiesBrowser, els.setProxyMode, els.setProxyAddr,
     els.setLimit, els.setConcurrency, els.setMediaOnly, els.setMaxRetries,
+    els.setDiskReserveGb, els.setDiskReservePct,
     els.setAutoRetry, els.setIncremental, els.setStopAfterSkips,
     els.setCloudEnabled, els.setCloudDeleteLocal, els.setCloudTarget,
-  ].forEach((input) => {
+  ].filter(Boolean).forEach((input) => {
     input.addEventListener("change", () => {
       readSettingsFromInputs();
       commitSettings();
@@ -4143,7 +4266,7 @@ async function init() {
     applyServerState(data);
     await Promise.allSettled([fetchLogs(), loadFolders(true), loadShortcutConfig()]);
     const syncing = Boolean(data?.env?.cloudSync?.syncing);
-    if (data.running || data.busy || data.paused || syncing) startPolling();
+    if (data.running || data.busy || data.paused || data.diskPaused || syncing) startPolling();
   } catch {
     toast("无法连接 XDL 后端服务", "bad");
   }

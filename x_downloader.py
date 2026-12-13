@@ -802,6 +802,114 @@ def collect_new_files(
     return new_files
 
 
+def check_sqlite_health(
+    paths: list[Path] | None = None,
+    checkpoint_wal: bool = True,
+) -> dict:
+    """Inspect SQLite WAL state and run quick_check on existing download databases."""
+    targets = list(paths) if paths is not None else [ARCHIVE_FILE, LEDGER_FILE]
+    databases: dict[str, dict] = {}
+    all_ok = True
+    for raw_path in targets:
+        db_path = Path(raw_path)
+        name = db_path.name
+        if not db_path.exists():
+            continue
+        wal_path = Path(str(db_path) + "-wal")
+        try:
+            wal_bytes = wal_path.stat().st_size if wal_path.is_file() else 0
+        except OSError:
+            wal_bytes = 0
+        journal_mode = ""
+        quick_check = ""
+        err_msg: str | None = None
+        db_ok = False
+        con: sqlite3.Connection | None = None
+        try:
+            con = sqlite3.connect(str(db_path), timeout=15)
+            con.execute("PRAGMA busy_timeout=15000")
+            row_mode = con.execute("PRAGMA journal_mode").fetchone()
+            journal_mode = str(row_mode[0] if row_mode else "")
+            if journal_mode.lower() == "wal" and checkpoint_wal:
+                try:
+                    con.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                except sqlite3.Error as wal_exc:
+                    err_msg = str(wal_exc)
+            row_qc = con.execute("PRAGMA quick_check(1)").fetchone()
+            quick_check = str(row_qc[0] if row_qc else "")
+            db_ok = quick_check.lower() == "ok" and err_msg is None
+            try:
+                wal_bytes = wal_path.stat().st_size if wal_path.is_file() else 0
+            except OSError:
+                pass
+        except sqlite3.Error as exc:
+            err_msg = str(exc)
+            db_ok = False
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+        if not db_ok:
+            all_ok = False
+        databases[name] = {
+            "ok": db_ok,
+            "journalMode": journal_mode,
+            "quickCheck": quick_check,
+            "walBytes": wal_bytes,
+            "error": err_msg,
+        }
+    return {
+        "ok": all_ok,
+        "checkedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "databases": databases,
+    }
+
+
+def register_media_files(
+    paths: list[Path | str],
+    username: str | None = None,
+    source: str = "download",
+) -> int:
+    """Record explicit completed media files in archive and ledger before local deletion."""
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    rows: list[tuple] = []
+    seen_keys: set[str] = set()
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.is_file() or path.suffix.lower() in {".part", ".tmp"}:
+            continue
+        parsed = parse_media_name(path.name, username)
+        if parsed is None:
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if stat.st_size <= 0:
+            continue
+        key = archive_entry(parsed["tweet"], parsed["num"])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        rows.append((
+            key,
+            username or parsed["user"],
+            parsed["tweet"],
+            parsed["num"],
+            path.name,
+            str(path),
+            stat.st_size,
+            now,
+            source,
+        ))
+    if not rows:
+        return 0
+    _write_media_rows(rows)
+    return len(rows)
+
+
 def count_skipped_from_log(text: str) -> int:
     """Count gallery-dl's output lines that mean an item already existed."""
     seen: set[str] = set()

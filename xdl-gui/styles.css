@@ -1374,6 +1374,7 @@ body[data-view="logs"] .roundbar { display: none !important; }
 
 .st { display: inline-flex; align-items: center; justify-content: center; height: 24px; padding: 0 8px; border-radius: var(--r-xs); font-size: 12px; font-weight: 500; white-space: nowrap; }
 .st-waiting, .st-paused { background: var(--p-surface-2); color: var(--p-ink-2); border: 1px solid var(--line); }
+.st-paused_disk_full { background: var(--warn-soft); color: var(--warn-ink); border: 1px solid color-mix(in oklab, var(--warn) 35%, transparent); }
 .st-active { background: var(--cloud-soft); color: var(--p-accent); }
 .st-done { background: var(--ok-soft); color: var(--ok-ink); }
 .st-failed { background: var(--bad-soft); color: var(--bad-ink); }
@@ -1414,8 +1415,8 @@ body[data-view="logs"] .roundbar { display: none !important; }
 .f-tries { font-family: var(--font-mono); font-size: 12px; color: var(--p-ink-2); }
 .f-tries.at-limit { color: var(--bad-ink); }
 .reason { display: inline-flex; align-items: center; height: 24px; padding: 0 8px; border-radius: var(--r-xs); font-size: 12px; font-weight: 500; }
-.reason-timeout { background: var(--warn-soft); color: var(--warn-ink); }
-.reason-network, .reason-forbidden, .reason-notfound { background: var(--bad-soft); color: var(--bad-ink); }
+.reason-timeout, .reason-disk_full { background: var(--warn-soft); color: var(--warn-ink); }
+.reason-network, .reason-forbidden, .reason-notfound, .reason-account_suspended, .reason-account_not_found, .reason-config_error { background: var(--bad-soft); color: var(--bad-ink); }
 
 /* Logs Terminal */
 .log-filters-right { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
@@ -1591,6 +1592,45 @@ body[data-view="logs"] .roundbar { display: none !important; }
 .cfb-head strong { font-size: 13px; color: var(--bad-ink); }
 .field-head-inline { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); flex-wrap: wrap; }
 .field-hint { font-size: 11px; color: var(--p-muted); }
+
+/* Disk Backpressure Metrics Strip & Pause Banner */
+.disk-metrics-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2) var(--s-5);
+  padding: var(--s-2) var(--s-4);
+  background: var(--p-surface-2);
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.dm-item { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.dm-label { color: var(--p-muted); }
+.dm-val { color: var(--p-ink); font-weight: 600; }
+.dm-val.is-low { color: var(--bad-ink); }
+
+.disk-pause-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  padding: var(--s-3) var(--s-4);
+  background: var(--warn-soft);
+  border-bottom: 1px solid color-mix(in oklab, var(--warn) 35%, transparent);
+  flex-wrap: wrap;
+}
+.dpb-main { flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.dpb-top { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+.dpb-phase {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 8px;
+  border-radius: var(--r-xs); font-size: 11px; font-weight: 600;
+  background: color-mix(in oklab, var(--warn) 20%, transparent);
+  color: var(--warn-ink);
+}
+.dpb-title { font-size: 13px; font-weight: 600; color: var(--p-ink); }
+.dpb-meta { font-size: 12px; color: var(--p-ink-2); margin-left: auto; }
+.dpb-sub { font-size: 12px; color: var(--p-ink-2); }
+.dpb-actions { display: flex; align-items: center; gap: var(--s-2); flex: none; }
 
 /* Live Cloud Sync Bar (Downloads View) */
 .cloud-sync-bar {
@@ -2214,6 +2254,12 @@ body[data-view="logs"] .roundbar { display: none !important; }
   .f-state { grid-area: st; justify-self: end; }
   .f-ops { grid-area: ops; gap: var(--s-2); }
   .cloud-sync-bar { padding: var(--s-3); gap: var(--s-2); }
+  .disk-metrics-strip { padding: var(--s-2) var(--s-3); gap: var(--s-1) var(--s-3); }
+  .disk-pause-banner { padding: var(--s-3); gap: var(--s-2); }
+  .dpb-main { flex: 1 1 100%; width: 100%; }
+  .dpb-meta { margin-left: 0; }
+  .dpb-actions { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-2); }
+  .dpb-actions > .btn { width: 100%; min-width: 0; }
   .csb-main { flex: 1 1 100%; width: 100%; min-width: 0; }
   .csb-actions { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-2); }
   .csb-actions > .btn { width: 100%; min-width: 0; }
