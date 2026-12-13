@@ -151,6 +151,47 @@ def _normalize_protected_accounts(items: list[str]) -> set[str]:
     return {item.strip().lstrip("@").lower() for item in items if item.strip().lstrip("@")}
 
 
+def _normalize_account_node_map(raw: Mapping[str, str] | str | None) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    if raw is None:
+        return normalized
+    if isinstance(raw, str):
+        pairs: list[tuple[str, str]] = []
+        for entry in raw.split(","):
+            item = entry.strip()
+            if ":" not in item:
+                continue
+            user, node = item.split(":", 1)
+            pairs.append((user, node))
+    else:
+        pairs = [(str(k), str(v)) for k, v in raw.items()]
+
+    for raw_user, raw_node in pairs:
+        user = raw_user.strip().lstrip("@").lower()
+        node = raw_node.strip().lower()
+        if user and node in {"flexus", "altare"}:
+            normalized[user] = node
+    return normalized
+
+
+def _extract_netscape_cookie_secrets(text: str) -> list[str]:
+    secrets: list[str] = []
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 7 and parts[5].strip() in {"auth_token", "ct0"}:
+            val = parts[6].strip()
+            if val:
+                secrets.append(val)
+    return secrets
+
+
+def _decode_cookies_txt(raw: str) -> str:
+    cleaned = raw.strip()
+    if "\t" in cleaned and ("# Netscape" in cleaned or ".x.com" in cleaned or ".twitter.com" in cleaned):
+        return cleaned if cleaned.endswith("\n") else cleaned + "\n"
+    return base64.b64decode(cleaned).decode("utf-8")
+
+
 def _normalize_allowed_domains(items: list[str]) -> list[str]:
     seen: set[str] = set()
     merged: list[str] = []
@@ -182,6 +223,7 @@ class AppConfig:
     x_cookie_auth_token: str = ""
     x_cookie_ct0: str = ""
     x_cookies_txt_b64: str = ""
+    x_cookies_txt_b: str = ""
     x_cookies_file: str = ""
 
     # 3. Google Drive
@@ -237,6 +279,21 @@ class AppConfig:
     box_keepalive_hold_sec: int = 30
     box_worker_concurrency: int = 4
 
+    # 6b. Altare remote worker
+    altare_enabled: bool = False
+    altare_ssh_host: str = ""
+    altare_ssh_port: int = 22
+    altare_ssh_user: str = "root"
+    altare_ssh_key_path: str = ""
+    altare_remote_repo_dir: str = "/opt/X_Download"
+    altare_concurrency: int = 2
+    altare_batch_max_bytes: int = 6 * 1024 * 1024 * 1024
+    altare_lease_sec: int = 900
+    altare_light_overflow_threshold: int = 20
+    altare_batch_max_tasks: int = 30
+    altare_batch_timeout_sec: int = 3600
+    account_node_map: dict[str, str] = field(default_factory=dict)
+
     # 7. HK Flexus proxy
     hk_proxy_enabled: bool = True
     hk_proxy_local_direct: bool | None = None
@@ -273,7 +330,7 @@ class AppConfig:
         self.sg1_concurrency = resolved_conc
 
         if self.hk_proxy_local_direct is None:
-            self.hk_proxy_local_direct = self.node_role in {"flexus", "hk-flexus"}
+            self.hk_proxy_local_direct = self.node_role in {"flexus", "hk-flexus", "altare"}
         else:
             self.hk_proxy_local_direct = bool(self.hk_proxy_local_direct)
 
@@ -303,6 +360,14 @@ class AppConfig:
         }
         self.watch_accounts = _normalize_accounts(list(self.watch_accounts))
         self.hk_proxy_allowed_domains = _normalize_allowed_domains(list(self.hk_proxy_allowed_domains))
+        self.account_node_map = _normalize_account_node_map(self.account_node_map)
+        self.altare_ssh_port = max(1, min(65535, int(self.altare_ssh_port)))
+        self.altare_concurrency = max(1, int(self.altare_concurrency))
+        self.altare_batch_max_bytes = max(1, int(self.altare_batch_max_bytes))
+        self.altare_lease_sec = max(30, int(self.altare_lease_sec))
+        self.altare_light_overflow_threshold = max(1, int(self.altare_light_overflow_threshold))
+        self.altare_batch_max_tasks = max(1, int(self.altare_batch_max_tasks))
+        self.altare_batch_timeout_sec = max(60, int(self.altare_batch_timeout_sec))
 
 
 def _register_sensitive_config(cfg: AppConfig) -> None:
@@ -310,6 +375,7 @@ def _register_sensitive_config(cfg: AppConfig) -> None:
         cfg.x_cookie_auth_token,
         cfg.x_cookie_ct0,
         cfg.x_cookies_txt_b64,
+        cfg.x_cookies_txt_b,
         cfg.gdrive_client_secret,
         cfg.box_token,
         cfg.hk_proxy_pass,
@@ -325,12 +391,15 @@ def _register_sensitive_config(cfg: AppConfig) -> None:
     if cfg.x_cookies_txt_b64:
         try:
             decoded = base64.b64decode(cfg.x_cookies_txt_b64.strip()).decode("utf-8", errors="ignore")
-            for line in decoded.splitlines():
-                parts = line.split("\t")
-                if len(parts) >= 7 and parts[5] in {"auth_token", "ct0"}:
-                    secrets.append(parts[6].strip())
+            secrets.extend(_extract_netscape_cookie_secrets(decoded))
         except (ValueError, binascii.Error):
             pass
+    if cfg.x_cookies_txt_b:
+        try:
+            decoded_b = _decode_cookies_txt(cfg.x_cookies_txt_b)
+        except (ValueError, binascii.Error, UnicodeDecodeError):
+            decoded_b = cfg.x_cookies_txt_b
+        secrets.extend(_extract_netscape_cookie_secrets(decoded_b))
     register_secrets(*secrets)
 
 
@@ -384,6 +453,7 @@ def load_config(
         x_cookie_auth_token=get("X_COOKIE_AUTH_TOKEN").strip(),
         x_cookie_ct0=get("X_COOKIE_CT0").strip(),
         x_cookies_txt_b64=get("X_COOKIES_TXT_B64").strip(),
+        x_cookies_txt_b=get("X_COOKIES_TXT_B").strip(),
         x_cookies_file=get("X_COOKIES_FILE").strip(),
         rclone_remote=get("RCLONE_REMOTE", "gdrive").strip() or "gdrive",
         gdrive_root_dir=get("GDRIVE_ROOT_DIR", "X视频归档").strip() or "X视频归档",
@@ -430,8 +500,27 @@ def load_config(
         box_keepalive_interval_days=_parse_float(env.get("BOX_KEEPALIVE_INTERVAL_DAYS"), 12.0),
         box_keepalive_hold_sec=max(1, _parse_int(env.get("BOX_KEEPALIVE_HOLD_SEC"), 30)),
         box_worker_concurrency=max(1, _parse_int(env.get("BOX_WORKER_CONCURRENCY"), 4)),
+        altare_enabled=_parse_bool(env.get("XDL_ALTARE_ENABLED"), False),
+        altare_ssh_host=get("XDL_ALTARE_SSH_HOST").strip(),
+        altare_ssh_port=max(1, min(65535, _parse_int(env.get("XDL_ALTARE_SSH_PORT"), 22))),
+        altare_ssh_user=get("XDL_ALTARE_SSH_USER", "root").strip() or "root",
+        altare_ssh_key_path=get("XDL_ALTARE_SSH_KEY_PATH").strip(),
+        altare_remote_repo_dir=get("XDL_ALTARE_REMOTE_REPO_DIR", "/opt/X_Download").strip() or "/opt/X_Download",
+        altare_concurrency=max(1, _parse_int(env.get("XDL_ALTARE_CONCURRENCY"), 2)),
+        altare_batch_max_bytes=max(
+            1, _parse_int(env.get("XDL_ALTARE_BATCH_MAX_BYTES"), 6 * 1024 * 1024 * 1024)
+        ),
+        altare_lease_sec=max(30, _parse_int(env.get("XDL_ALTARE_LEASE_SEC"), 900)),
+        altare_light_overflow_threshold=max(
+            1, _parse_int(env.get("XDL_ALTARE_LIGHT_OVERFLOW_THRESHOLD"), 20)
+        ),
+        altare_batch_max_tasks=max(1, _parse_int(env.get("XDL_ALTARE_BATCH_MAX_TASKS"), 30)),
+        altare_batch_timeout_sec=max(60, _parse_int(env.get("XDL_ALTARE_BATCH_TIMEOUT_SEC"), 3600)),
+        account_node_map=_normalize_account_node_map(env.get("XDL_ACCOUNT_NODE_MAP")),
         hk_proxy_enabled=_parse_bool(env.get("HK_PROXY_ENABLED"), True),
-        hk_proxy_local_direct=_parse_bool(env.get("HK_PROXY_LOCAL_DIRECT"), is_flexus_primary),
+        hk_proxy_local_direct=_parse_bool(
+            env.get("HK_PROXY_LOCAL_DIRECT"), is_flexus_primary or node_role == "altare"
+        ),
         hk_proxy_scheme=(get("HK_PROXY_SCHEME", "http").strip() or "http").lower(),
         hk_proxy_host=get("HK_PROXY_HOST", "183.87.153.212").strip(),
         hk_proxy_port=_parse_int(env.get("HK_PROXY_PORT"), 10808),
@@ -494,6 +583,14 @@ def _write_secure_file(path: Path, content: str) -> Path:
 
 def materialize_cookies_file(cfg: AppConfig) -> Path | None:
     """Materialize Netscape cookies.txt (0600) under cfg.xdl_home or return existing x_cookies_file."""
+    if cfg.node_role == "altare" and cfg.x_cookies_txt_b:
+        register_secrets(cfg.x_cookies_txt_b)
+        content = _decode_cookies_txt(cfg.x_cookies_txt_b)
+        extracted = _extract_netscape_cookie_secrets(content)
+        if extracted:
+            register_secrets(*extracted)
+        return _write_secure_file(cfg.xdl_home / "runtime_cookies_altare.txt", content)
+
     runtime_path = cfg.xdl_home / "runtime_cookies.txt"
 
     if cfg.x_cookie_auth_token and cfg.x_cookie_ct0:

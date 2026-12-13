@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import random
 import re
 from enum import Enum
@@ -33,6 +34,42 @@ class ErrorType(str, Enum):
 PERMANENT_ERROR_TYPES: frozenset[ErrorType] = frozenset({ErrorType.NOT_FOUND_404})
 
 _RETRY_AFTER_RE = re.compile(r"retry[-_\s]*after\s*[:=]\s*(\d+)", re.IGNORECASE)
+_DISK_FULL_RE = re.compile(
+    r"\berrno\s*28\b|"
+    r"\benospc\b|"
+    r"no\s+space\s+left(?:\s+on\s+device)?|"
+    r"database\s+or\s+disk\s+is\s+full|"
+    r"disk\s+(?:is\s+)?full|"
+    r"not\s+enough\s+(?:disk\s+)?space|"
+    r"out\s+of\s+disk\s+space|"
+    r"磁盘空间不足|"
+    r"设备空间不足",
+    re.IGNORECASE,
+)
+_DISK_FULL_ERRNOS = frozenset({errno.ENOSPC, 28, getattr(errno, "EDQUOT", 122)})
+
+
+def is_disk_full_error(exc_or_text: BaseException | str | None) -> bool:
+    """Return True if an exception or error text indicates local disk exhaustion (ENOSPC/Errno 28)."""
+    if exc_or_text is None:
+        return False
+
+    if isinstance(exc_or_text, BaseException):
+        visited: set[int] = set()
+        cur: BaseException | None = exc_or_text
+        while cur is not None and id(cur) not in visited:
+            visited.add(id(cur))
+            if isinstance(cur, OSError) and getattr(cur, "errno", None) in _DISK_FULL_ERRNOS:
+                return True
+            cur = cur.__cause__ or cur.__context__
+        text = str(exc_or_text)
+    else:
+        text = str(exc_or_text)
+
+    lower = text.lower()
+    if "storagequotaexceeded" in lower or "insufficient storage" in lower:
+        return False
+    return bool(_DISK_FULL_RE.search(text))
 
 
 def _summarize_redacted(text: str, max_len: int = 300) -> str:
@@ -105,6 +142,9 @@ def classify_download_error(text: str, *, used_proxy: bool = False) -> tuple[Err
     lower = redacted.lower()
     retry_after = _parse_retry_after(redacted)
 
+    if is_disk_full_error(redacted):
+        return ErrorType.DISK_LOW, summary, None
+
     if (
         "429" in lower
         or "too many requests" in lower
@@ -162,9 +202,6 @@ def classify_download_error(text: str, *, used_proxy: bool = False) -> tuple[Err
     ):
         return ErrorType.PROXY_ERROR, summary, None
 
-    if "no space left" in lower or "enospc" in lower or "disk full" in lower:
-        return ErrorType.DISK_LOW, summary, None
-
     if (
         "timed out" in lower
         or "timeout" in lower
@@ -211,6 +248,9 @@ def classify_drive_error(text: str) -> tuple[ErrorType, str]:
     ):
         return ErrorType.DRIVE_RATE_LIMIT, summary
 
+    if is_disk_full_error(redacted):
+        return ErrorType.DISK_LOW, summary
+
     if (
         "webviewlink" in lower
         or "link verify" in lower
@@ -219,9 +259,6 @@ def classify_drive_error(text: str) -> tuple[ErrorType, str]:
         or "drive_primary_url" in lower
     ):
         return ErrorType.DRIVE_LINK_VERIFY_FAILED, summary
-
-    if "no space left" in lower or "enospc" in lower:
-        return ErrorType.DISK_LOW, summary
 
     return ErrorType.DRIVE_UPLOAD_ERROR, summary
 
@@ -279,4 +316,5 @@ __all__ = [
     "classify_download_error",
     "classify_drive_error",
     "compute_backoff_seconds",
+    "is_disk_full_error",
 ]

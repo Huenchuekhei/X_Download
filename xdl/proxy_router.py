@@ -59,7 +59,16 @@ class ProxyRouter:
             creds = ""
         return f"{scheme}://{creds}{host}:{port}"
 
-    def resolve_proxy(self, username: str, *, force_proxy: bool | None = None) -> str | None:
+    def resolve_proxy(
+        self,
+        username: str,
+        *,
+        force_proxy: bool | None = None,
+        node: str | None = None,
+    ) -> str | None:
+        eff_node = (node if node is not None else self.cfg.node_role or "").strip().lower()
+        if eff_node == "altare" or eff_node.startswith("altare:"):
+            return None
         if force_proxy is False:
             return None
         if force_proxy is None:
