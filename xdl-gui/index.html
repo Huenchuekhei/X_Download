@@ -450,6 +450,38 @@
             <span class="sb-right mono" id="sb-time">已用 00:00</span>
           </div>
 
+          <!-- Disk Backpressure Metrics Strip -->
+          <div class="disk-metrics-strip" id="disk-metrics-strip" aria-label="本地磁盘与缓存占用">
+            <div class="dm-item">
+              <span class="dm-label">磁盘剩余</span>
+              <strong class="mono dm-val" id="dm-free">—</strong>
+            </div>
+            <div class="dm-item">
+              <span class="dm-label">本地待上传</span>
+              <strong class="mono dm-val" id="dm-pending">—</strong>
+            </div>
+            <div class="dm-item">
+              <span class="dm-label">下载中占用</span>
+              <strong class="mono dm-val" id="dm-active">—</strong>
+            </div>
+          </div>
+
+          <!-- Disk Pause Banner -->
+          <div class="disk-pause-banner hidden" id="disk-pause-banner" role="alert" aria-live="assertive">
+            <div class="dpb-main">
+              <div class="dpb-top">
+                <span class="dpb-phase">磁盘暂停</span>
+                <strong class="dpb-title" id="dpb-title">磁盘可用空间不足，队列已自动暂停</strong>
+                <span class="dpb-meta mono" id="dpb-meta"></span>
+              </div>
+              <div class="dpb-sub" id="dpb-sub">自动恢复条件：云盘同步释放空间达到恢复阈值后自动继续（已保留 .part 断点，不消耗重试次数）</div>
+            </div>
+            <div class="dpb-actions">
+              <button class="btn primary btn-sm" id="btn-dpb-sync" type="button">立即同步释放空间</button>
+              <button class="btn ghost btn-sm" id="btn-dpb-resume" type="button">检查并恢复</button>
+            </div>
+          </div>
+
           <!-- Live Google Drive Sync & Failure Banner -->
           <div class="cloud-sync-bar hidden" id="cloud-sync-bar" aria-live="polite">
             <div class="csb-main">
@@ -589,6 +621,9 @@
               <div class="toolbar">
                 <div class="chips" role="group" aria-label="按失败原因筛选">
                   <button class="chip active" data-reason="all" aria-pressed="true" type="button">全部 <b id="f-all">0</b></button>
+                  <button class="chip" data-reason="disk_full" aria-pressed="false" type="button">磁盘空间不足 <b id="f-disk_full">0</b></button>
+                  <button class="chip" data-reason="account_unavailable" aria-pressed="false" type="button">账号停用/不存在 <b id="f-account_unavailable">0</b></button>
+                  <button class="chip" data-reason="config_error" aria-pressed="false" type="button">本地配置 <b id="f-config_error">0</b></button>
                   <button class="chip" data-reason="timeout" aria-pressed="false" type="button">超时 <b id="f-timeout">0</b></button>
                   <button class="chip" data-reason="network" aria-pressed="false" type="button">网络 <b id="f-network">0</b></button>
                   <button class="chip" data-reason="forbidden" aria-pressed="false" type="button">权限 <b id="f-forbidden">0</b></button>
@@ -984,6 +1019,9 @@
                   <span class="mono" id="storage-detail-label">目录：/opt/X_Download/downloads</span>
                   <button class="linkbtn" id="btn-backfill" type="button">重建档案</button>
                 </div>
+                <div class="storage-meta">
+                  <span class="mono" id="storage-usage-line">待上传 — · 下载中占用 —</span>
+                </div>
               </div>
 
               <div class="storage-card traffic-summary-card">
@@ -1057,6 +1095,25 @@
                     <button type="button" data-step="-1" data-for="set-max-retries" aria-label="减少"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
                     <input id="set-max-retries" type="number" min="1" max="5" step="1" value="3">
                     <button type="button" data-step="1" data-for="set-max-retries" aria-label="增加"><svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg></button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field">
+                  <label for="set-disk-reserve-gb">最小预留空间 (GiB)</label>
+                  <div class="stepper">
+                    <button type="button" data-step="-1" data-for="set-disk-reserve-gb" aria-label="减少"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
+                    <input id="set-disk-reserve-gb" type="number" min="3" max="500" step="1" value="3">
+                    <button type="button" data-step="1" data-for="set-disk-reserve-gb" aria-label="增加"><svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg></button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="set-disk-reserve-pct">最小预留比例 (%)</label>
+                  <div class="stepper">
+                    <button type="button" data-step="-5" data-for="set-disk-reserve-pct" aria-label="减少"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
+                    <input id="set-disk-reserve-pct" type="number" min="10" max="50" step="5" value="10">
+                    <button type="button" data-step="5" data-for="set-disk-reserve-pct" aria-label="增加"><svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg></button>
                   </div>
                 </div>
               </div>
