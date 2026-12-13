@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -12,7 +13,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from xdl.errors import DriveUploadError, ErrorType, PERMANENT_ERROR_TYPES
+from xdl.errors import DriveUploadError, ErrorType, PERMANENT_ERROR_TYPES, compute_backoff_seconds
 from xdl.redact import redact_text
 
 
@@ -22,6 +23,7 @@ class TaskStatus(str, Enum):
     RUNNING_SG1 = "RUNNING_SG1"
     UPLOADING_SG1 = "UPLOADING_SG1"
     DISPATCHED_BOX = "DISPATCHED_BOX"
+    DISPATCHED_ALTARE = "DISPATCHED_ALTARE"
     COMPLETED = "COMPLETED"
     FAILED_RETRYABLE = "FAILED_RETRYABLE"
     DEAD_LETTER = "DEAD_LETTER"
@@ -33,7 +35,15 @@ _ACTIVE_STATUSES = (
     TaskStatus.RUNNING_SG1.value,
     TaskStatus.UPLOADING_SG1.value,
     TaskStatus.DISPATCHED_BOX.value,
+    TaskStatus.DISPATCHED_ALTARE.value,
     TaskStatus.FAILED_RETRYABLE.value,
+)
+_VALID_PINNED_NODES = frozenset({"flexus", "altare"})
+_LEASED_STATUSES = (
+    TaskStatus.DISPATCHED_ALTARE.value,
+    TaskStatus.DISPATCHED_BOX.value,
+    TaskStatus.RUNNING_SG1.value,
+    TaskStatus.UPLOADING_SG1.value,
 )
 
 
@@ -43,6 +53,32 @@ def _utc_now_iso() -> str:
 
 def _norm_username(username: str) -> str:
     return str(username or "").strip().lstrip("@").lower()
+
+
+def compute_sticky_node(
+    username: str,
+    *,
+    protected: bool = False,
+    account_node_map: dict[str, str] | None = None,
+    existing_pin: str = "",
+    prefer_node: str | None = None,
+) -> str:
+    """Resolve deterministic sticky execution node ('flexus' or 'altare') for an account."""
+    if protected:
+        return "flexus"
+    norm = _norm_username(username)
+    if account_node_map:
+        mapped = str(account_node_map.get(norm, "") or "").strip().lower()
+        if mapped in _VALID_PINNED_NODES:
+            return mapped
+    pin = str(existing_pin or "").strip().lower()
+    if pin in _VALID_PINNED_NODES:
+        return pin
+    pref = str(prefer_node or "").strip().lower()
+    if pref in _VALID_PINNED_NODES:
+        return pref
+    digest = hashlib.sha256(norm.encode("utf-8")).digest()
+    return "altare" if (digest[0] % 2 == 1) else "flexus"
 
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -81,6 +117,14 @@ class QueueStore:
             self._conn.execute("PRAGMA busy_timeout=30000;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
 
+    def _ensure_column(self, table: str, col: str, col_def: str) -> None:
+        if not table.isidentifier() or not col.isidentifier():
+            raise ValueError(f"Invalid SQLite identifier: {table}.{col}")
+        rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        existing_cols = {str(r["name"]) for r in rows}
+        if col not in existing_cols:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+
     def _init_schema(self) -> None:
         with self._lock:
             with self._conn:
@@ -96,6 +140,7 @@ class QueueStore:
                         backfill_completed INTEGER NOT NULL DEFAULT 0,
                         last_tweet_id TEXT NOT NULL DEFAULT '',
                         last_synced_at TEXT NOT NULL DEFAULT '',
+                        pinned_node TEXT NOT NULL DEFAULT '',
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     );
@@ -129,6 +174,8 @@ class QueueStore:
                         max_height INTEGER NOT NULL DEFAULT 0,
                         batch_id TEXT REFERENCES batches(batch_id),
                         assigned_node TEXT NOT NULL DEFAULT '',
+                        lease_until REAL,
+                        heartbeat_at REAL,
                         retry_count INTEGER NOT NULL DEFAULT 0,
                         max_retries INTEGER NOT NULL DEFAULT 5,
                         next_retry_at REAL,
@@ -170,6 +217,15 @@ class QueueStore:
                         updated_at TEXT NOT NULL
                     );
                     """
+                )
+                self._ensure_column("tasks", "lease_until", "REAL")
+                self._ensure_column("tasks", "heartbeat_at", "REAL")
+                self._ensure_column("accounts", "pinned_node", "TEXT NOT NULL DEFAULT ''")
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_tasks_lease_until ON tasks(status, lease_until)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_tasks_assigned_node_status ON tasks(assigned_node, status)"
                 )
 
     def close(self) -> None:
@@ -277,6 +333,61 @@ class QueueStore:
         with self._lock:
             row = self._conn.execute("SELECT * FROM accounts WHERE username = ?", (norm,)).fetchone()
             return _row_to_dict(row)
+
+    def get_account_pinned_node(self, username: str) -> str:
+        norm = _norm_username(username)
+        if not norm:
+            return ""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT pinned_node FROM accounts WHERE username = ?", (norm,)
+            ).fetchone()
+            if row is None:
+                return ""
+            return str(row["pinned_node"] or "").strip().lower()
+
+    def pin_account_node(
+        self,
+        username: str,
+        node: str,
+        *,
+        only_if_unpinned: bool = True,
+    ) -> str:
+        norm = _norm_username(username)
+        if not norm:
+            raise ValueError("username must not be empty")
+        target = str(node or "").strip().lower()
+        if target not in _VALID_PINNED_NODES:
+            raise ValueError(f"node must be one of {sorted(_VALID_PINNED_NODES)}, got {node!r}")
+        now = _utc_now_iso()
+        with self._lock:
+            with self._conn:
+                self.upsert_account(norm)
+                if only_if_unpinned:
+                    self._conn.execute(
+                        """
+                        UPDATE accounts
+                           SET pinned_node = ?,
+                               updated_at = ?
+                         WHERE username = ?
+                           AND (pinned_node IS NULL OR pinned_node = '')
+                        """,
+                        (target, now, norm),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE accounts
+                           SET pinned_node = ?,
+                               updated_at = ?
+                         WHERE username = ?
+                        """,
+                        (target, now, norm),
+                    )
+                row = self._conn.execute(
+                    "SELECT pinned_node FROM accounts WHERE username = ?", (norm,)
+                ).fetchone()
+                return str(row["pinned_node"] or "").strip().lower() if row is not None else ""
 
     def mark_account_backfill_completed(self, username: str, completed: bool = True) -> None:
         norm = _norm_username(username)
@@ -520,45 +631,187 @@ class QueueStore:
         *,
         worker_node: str = "sg1",
         include_backfill: bool = True,
+        lease_sec: float | None = None,
+        now: float | None = None,
+        exclude_altare_pinned: bool = False,
+        protected_accounts: set[str] | None = None,
+        account_node_map: dict[str, str] | None = None,
+        allow_flexus_only_heavy: bool = False,
+        altare_batch_max_bytes: int | None = None,
     ) -> dict[str, Any] | None:
-        now = _utc_now_iso()
+        now_ts = time.time() if now is None else float(now)
+        now_iso = _utc_now_iso()
+        lease_until = (now_ts + max(1.0, float(lease_sec))) if lease_sec is not None else None
+        heartbeat_at = now_ts if lease_sec is not None else None
+        prot_set = {_norm_username(u) for u in (protected_accounts or set()) if _norm_username(u)}
+        node_map = {
+            _norm_username(k): str(v or "").strip().lower()
+            for k, v in (account_node_map or {}).items()
+            if _norm_username(k)
+        }
+
         with self._lock:
             with self._conn:
-                if include_backfill:
-                    row = self._conn.execute(
-                        """
-                        SELECT * FROM tasks
-                         WHERE status = ?
-                         ORDER BY priority ASC, id ASC
-                         LIMIT 1
-                        """,
-                        (TaskStatus.PENDING_LIGHT.value,),
-                    ).fetchone()
-                else:
-                    row = self._conn.execute(
-                        """
-                        SELECT * FROM tasks
-                         WHERE status = ? AND task_kind = 'tweet'
-                         ORDER BY priority ASC, id ASC
-                         LIMIT 1
-                        """,
-                        (TaskStatus.PENDING_LIGHT.value,),
-                    ).fetchone()
-                if row is None:
-                    return None
-                self._conn.execute(
-                    """
-                    UPDATE tasks
-                       SET status = ?,
-                           assigned_node = ?,
-                           started_at = COALESCE(started_at, ?),
-                           updated_at = ?
-                     WHERE id = ?
+                kind_clause = "" if include_backfill else "AND t.task_kind = 'tweet'"
+                rows = self._conn.execute(
+                    f"""
+                    SELECT t.*,
+                           COALESCE(a.protected, 0) AS acct_protected,
+                           COALESCE(a.pinned_node, '') AS acct_pinned_node
+                      FROM tasks t
+                      LEFT JOIN accounts a ON a.username = t.username
+                     WHERE t.status = ?
+                       AND (t.lease_until IS NULL OR t.lease_until < ?)
+                       {kind_clause}
+                     ORDER BY t.priority ASC, t.id ASC
                     """,
-                    (TaskStatus.RUNNING_SG1.value, worker_node, now, now, row["id"]),
-                )
-                updated = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
-                return _row_to_dict(updated)
+                    (TaskStatus.PENDING_LIGHT.value, now_ts),
+                ).fetchall()
+
+                for row in rows:
+                    uname = _norm_username(row["username"])
+                    is_prot = bool(row["acct_protected"]) or (uname in prot_set)
+                    db_pin = str(row["acct_pinned_node"] or "").strip().lower()
+                    map_pin = node_map.get(uname, "")
+
+                    if exclude_altare_pinned and not is_prot:
+                        if db_pin == "altare" or map_pin == "altare":
+                            continue
+
+                    cur = self._conn.execute(
+                        """
+                        UPDATE tasks
+                           SET status = ?,
+                               assigned_node = ?,
+                               lease_until = ?,
+                               heartbeat_at = ?,
+                               started_at = COALESCE(started_at, ?),
+                               updated_at = ?
+                         WHERE id = ?
+                           AND status = ?
+                           AND (lease_until IS NULL OR lease_until < ?)
+                        """,
+                        (
+                            TaskStatus.RUNNING_SG1.value,
+                            worker_node,
+                            lease_until,
+                            heartbeat_at,
+                            now_iso,
+                            now_iso,
+                            row["id"],
+                            TaskStatus.PENDING_LIGHT.value,
+                            now_ts,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        continue
+
+                    if exclude_altare_pinned and not db_pin:
+                        has_altare_heavy = False
+                        if not is_prot and map_pin != "flexus":
+                            if altare_batch_max_bytes is not None:
+                                heavy_row = self._conn.execute(
+                                    """
+                                    SELECT 1 FROM tasks
+                                     WHERE username = ?
+                                       AND task_kind = 'tweet'
+                                       AND status = ?
+                                       AND estimated_bytes <= ?
+                                     LIMIT 1
+                                    """,
+                                    (uname, TaskStatus.PENDING_HEAVY.value, int(altare_batch_max_bytes)),
+                                ).fetchone()
+                            else:
+                                heavy_row = self._conn.execute(
+                                    """
+                                    SELECT 1 FROM tasks
+                                     WHERE username = ?
+                                       AND task_kind = 'tweet'
+                                       AND status = ?
+                                     LIMIT 1
+                                    """,
+                                    (uname, TaskStatus.PENDING_HEAVY.value),
+                                ).fetchone()
+                            has_altare_heavy = heavy_row is not None
+                        if is_prot or map_pin == "flexus" or not has_altare_heavy:
+                            self.pin_account_node(uname, "flexus", only_if_unpinned=True)
+
+                    updated = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
+                    return _row_to_dict(updated)
+
+                if not allow_flexus_only_heavy:
+                    return None
+
+                heavy_rows = self._conn.execute(
+                    """
+                    SELECT t.*,
+                           COALESCE(a.protected, 0) AS acct_protected,
+                           COALESCE(a.pinned_node, '') AS acct_pinned_node
+                      FROM tasks t
+                      LEFT JOIN accounts a ON a.username = t.username
+                     WHERE t.status = ?
+                       AND t.task_kind = 'tweet'
+                       AND (t.lease_until IS NULL OR t.lease_until < ?)
+                     ORDER BY t.priority ASC, t.id ASC
+                    """,
+                    (TaskStatus.PENDING_HEAVY.value, now_ts),
+                ).fetchall()
+
+                for row in heavy_rows:
+                    uname = _norm_username(row["username"])
+                    is_prot = bool(row["acct_protected"]) or (uname in prot_set)
+                    db_pin = str(row["acct_pinned_node"] or "").strip().lower()
+                    map_pin = node_map.get(uname, "")
+                    est_bytes = int(row["estimated_bytes"] or 0)
+                    oversized = bool(
+                        altare_batch_max_bytes is not None and est_bytes > int(altare_batch_max_bytes)
+                    )
+                    if not (is_prot or db_pin == "flexus" or map_pin == "flexus" or oversized):
+                        continue
+
+                    cur = self._conn.execute(
+                        """
+                        UPDATE tasks
+                           SET status = ?,
+                               assigned_node = ?,
+                               lease_until = ?,
+                               heartbeat_at = ?,
+                               started_at = COALESCE(started_at, ?),
+                               updated_at = ?
+                         WHERE id = ?
+                           AND status = ?
+                           AND (lease_until IS NULL OR lease_until < ?)
+                        """,
+                        (
+                            TaskStatus.RUNNING_SG1.value,
+                            worker_node,
+                            lease_until,
+                            heartbeat_at,
+                            now_iso,
+                            now_iso,
+                            row["id"],
+                            TaskStatus.PENDING_HEAVY.value,
+                            now_ts,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        continue
+
+                    if exclude_altare_pinned and not db_pin and (is_prot or map_pin == "flexus"):
+                        self.pin_account_node(uname, "flexus", only_if_unpinned=True)
+
+                    updated = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
+                    return _row_to_dict(updated)
+
+                return None
+
+    def count_pending_light_tweet_tasks(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM tasks WHERE status = ? AND task_kind = 'tweet'",
+                (TaskStatus.PENDING_LIGHT.value,),
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
 
     def mark_task_uploading(self, task_id: int) -> None:
         now = _utc_now_iso()
@@ -577,7 +830,7 @@ class QueueStore:
         files: list[dict[str, Any]],
         total_bytes: int = 0,
         completed_by: str = "sg1",
-    ) -> None:
+    ) -> bool:
         primary = drive_primary_url.strip() if isinstance(drive_primary_url, str) else ""
         if not primary:
             raise DriveUploadError(
@@ -617,9 +870,10 @@ class QueueStore:
                 if not tweet_id:
                     raise ValueError(f"Task {task_id} has empty tweet_id")
 
-                self._conn.execute(
+                already_task_completed = str(task["status"]) == TaskStatus.COMPLETED.value
+                cur_ledger = self._conn.execute(
                     """
-                    INSERT OR REPLACE INTO completed_tweets (
+                    INSERT OR IGNORE INTO completed_tweets (
                         tweet_id, username, tweet_url, tweet_created_at,
                         drive_primary_url, files_json, file_count, total_bytes,
                         completed_by, completed_at
@@ -645,12 +899,17 @@ class QueueStore:
                            last_error_type = '',
                            last_error = '',
                            next_retry_at = NULL,
-                           completed_at = ?,
+                           lease_until = NULL,
+                           heartbeat_at = NULL,
+                           completed_at = COALESCE(completed_at, ?),
                            updated_at = ?
                      WHERE id = ?
                     """,
                     (TaskStatus.COMPLETED.value, now, now, int(task_id)),
                 )
+                if already_task_completed:
+                    return False
+                return cur_ledger.rowcount > 0
 
     def complete_backfill_task(
         self,
@@ -672,6 +931,8 @@ class QueueStore:
                            last_error_type = '',
                            last_error = '',
                            next_retry_at = NULL,
+                           lease_until = NULL,
+                           heartbeat_at = NULL,
                            completed_at = ?,
                            updated_at = ?
                      WHERE id = ?
@@ -785,6 +1046,8 @@ class QueueStore:
                 task = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
                 if task is None:
                     raise ValueError(f"Task {task_id} not found")
+                if str(task["status"]) == TaskStatus.COMPLETED.value:
+                    return TaskStatus.COMPLETED
 
                 new_retry_count = int(task["retry_count"]) + 1
                 max_retries = int(task["max_retries"])
@@ -811,6 +1074,8 @@ class QueueStore:
                            last_error_type = ?,
                            last_error = ?,
                            assigned_node = '',
+                           lease_until = NULL,
+                           heartbeat_at = NULL,
                            updated_at = ?
                      WHERE id = ?
                     """,
@@ -933,6 +1198,324 @@ class QueueStore:
                 ).fetchall()
                 return bid, [_row_to_dict(r) for r in claimed if r is not None]
 
+    def claim_batch_for_altare(
+        self,
+        *,
+        worker_node: str = "altare",
+        max_bytes: int = 6 * 1024 * 1024 * 1024,
+        max_tasks: int = 30,
+        lease_sec: float = 900.0,
+        include_light_overflow: bool = False,
+        protected_accounts: set[str] | None = None,
+        account_node_map: dict[str, str] | None = None,
+        now: float | None = None,
+        batch_id: str | None = None,
+    ) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]]]:
+        now_ts = time.time() if now is None else float(now)
+        now_iso = _utc_now_iso()
+        lease_until = now_ts + max(1.0, float(lease_sec))
+        max_bytes_val = max(1, int(max_bytes))
+        max_tasks_val = max(1, int(max_tasks))
+        prot_set = {_norm_username(u) for u in (protected_accounts or set()) if _norm_username(u)}
+        node_map = {
+            _norm_username(k): str(v or "").strip().lower()
+            for k, v in (account_node_map or {}).items()
+            if _norm_username(k)
+        }
+
+        with self._lock:
+            with self._conn:
+                heavy_rows = self._conn.execute(
+                    """
+                    SELECT t.*,
+                           COALESCE(a.protected, 0) AS acct_protected,
+                           COALESCE(a.pinned_node, '') AS acct_pinned_node
+                      FROM tasks t
+                      LEFT JOIN accounts a ON a.username = t.username
+                     WHERE t.status = ?
+                       AND t.task_kind = 'tweet'
+                       AND (t.lease_until IS NULL OR t.lease_until < ?)
+                     ORDER BY t.priority ASC, t.id ASC
+                    """,
+                    (TaskStatus.PENDING_HEAVY.value, now_ts),
+                ).fetchall()
+
+                light_rows = self._conn.execute(
+                    """
+                    SELECT t.*,
+                           COALESCE(a.protected, 0) AS acct_protected,
+                           COALESCE(a.pinned_node, '') AS acct_pinned_node
+                      FROM tasks t
+                      LEFT JOIN accounts a ON a.username = t.username
+                     WHERE t.status = ?
+                       AND t.task_kind = 'tweet'
+                       AND (t.lease_until IS NULL OR t.lease_until < ?)
+                     ORDER BY t.priority ASC, t.id ASC
+                    """,
+                    (TaskStatus.PENDING_LIGHT.value, now_ts),
+                ).fetchall()
+
+                skipped_oversized: list[dict[str, Any]] = []
+                selected: list[sqlite3.Row] = []
+                total_bytes = 0
+                session_pins: dict[str, str] = {}
+
+                for is_light_pass, pool in ((False, heavy_rows), (True, light_rows)):
+                    for row in pool:
+                        if len(selected) >= max_tasks_val:
+                            break
+                        uname = _norm_username(row["username"])
+                        is_prot = bool(row["acct_protected"]) or (uname in prot_set)
+                        db_pin = session_pins.get(uname) or str(row["acct_pinned_node"] or "").strip().lower()
+                        map_pin = node_map.get(uname, "")
+
+                        if is_prot:
+                            if db_pin != "flexus":
+                                self.pin_account_node(uname, "flexus", only_if_unpinned=False)
+                                session_pins[uname] = "flexus"
+                            continue
+
+                        if map_pin == "flexus" or db_pin == "flexus":
+                            continue
+
+                        if is_light_pass and not (
+                            include_light_overflow or db_pin == "altare" or map_pin == "altare"
+                        ):
+                            continue
+
+                        task_bytes = max(0, int(row["estimated_bytes"] or 0))
+                        if task_bytes > max_bytes_val:
+                            row_dict = _row_to_dict(row)
+                            if row_dict is not None:
+                                skipped_oversized.append(row_dict)
+                            continue
+
+                        if total_bytes + task_bytes > max_bytes_val:
+                            continue
+
+                        selected.append(row)
+                        total_bytes += task_bytes
+                        if not db_pin:
+                            session_pins[uname] = "altare"
+
+                if not selected:
+                    return None, [], skipped_oversized
+
+                bid = batch_id or f"altare_{uuid.uuid4().hex[:12]}"
+                self._conn.execute(
+                    """
+                    INSERT INTO batches (
+                        batch_id, status, worker_node, task_count, estimated_bytes, created_at, dispatched_at
+                    ) VALUES (?, 'DISPATCHED', ?, 0, 0, ?, ?)
+                    """,
+                    (bid, worker_node, now_iso, now_iso),
+                )
+
+                claimed_ids: list[int] = []
+                claimed_bytes = 0
+                for row in selected:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE tasks
+                           SET status = ?,
+                               batch_id = ?,
+                               assigned_node = ?,
+                               lease_until = ?,
+                               heartbeat_at = ?,
+                               started_at = COALESCE(started_at, ?),
+                               updated_at = ?
+                         WHERE id = ?
+                           AND status IN (?, ?)
+                           AND (lease_until IS NULL OR lease_until < ?)
+                        """,
+                        (
+                            TaskStatus.DISPATCHED_ALTARE.value,
+                            bid,
+                            worker_node,
+                            lease_until,
+                            now_ts,
+                            now_iso,
+                            now_iso,
+                            row["id"],
+                            TaskStatus.PENDING_HEAVY.value,
+                            TaskStatus.PENDING_LIGHT.value,
+                            now_ts,
+                        ),
+                    )
+                    if cur.rowcount == 1:
+                        claimed_ids.append(int(row["id"]))
+                        claimed_bytes += max(0, int(row["estimated_bytes"] or 0))
+                        self.pin_account_node(row["username"], "altare", only_if_unpinned=False)
+
+                if not claimed_ids:
+                    self._conn.execute("DELETE FROM batches WHERE batch_id = ?", (bid,))
+                    return None, [], skipped_oversized
+
+                self._conn.execute(
+                    "UPDATE batches SET task_count = ?, estimated_bytes = ? WHERE batch_id = ?",
+                    (len(claimed_ids), claimed_bytes, bid),
+                )
+                placeholders = ",".join("?" for _ in claimed_ids)
+                claimed_rows = self._conn.execute(
+                    f"SELECT * FROM tasks WHERE id IN ({placeholders})",
+                    tuple(claimed_ids),
+                ).fetchall()
+                order_idx = {tid: idx for idx, tid in enumerate(claimed_ids)}
+                claimed_dicts = [_row_to_dict(r) for r in claimed_rows if r is not None]
+                claimed_dicts.sort(key=lambda d: order_idx.get(int(d["id"]), 0))
+                return bid, claimed_dicts, skipped_oversized
+
+    def refresh_task_lease(
+        self,
+        task_ids: list[int],
+        *,
+        lease_sec: float,
+        now: float | None = None,
+    ) -> int:
+        if not task_ids:
+            return 0
+        ids = [int(tid) for tid in task_ids]
+        now_ts = time.time() if now is None else float(now)
+        lease_until = now_ts + max(1.0, float(lease_sec))
+        now_iso = _utc_now_iso()
+        id_ph = ",".join("?" for _ in ids)
+        status_ph = ",".join("?" for _ in _LEASED_STATUSES)
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE tasks
+                       SET lease_until = ?,
+                           heartbeat_at = ?,
+                           updated_at = ?
+                     WHERE id IN ({id_ph})
+                       AND status IN ({status_ph})
+                    """,
+                    (lease_until, now_ts, now_iso, *ids, *_LEASED_STATUSES),
+                )
+                return int(cur.rowcount)
+
+    def refresh_batch_lease(
+        self,
+        batch_id: str,
+        *,
+        lease_sec: float,
+        now: float | None = None,
+    ) -> int:
+        bid = str(batch_id or "").strip()
+        if not bid:
+            return 0
+        now_ts = time.time() if now is None else float(now)
+        lease_until = now_ts + max(1.0, float(lease_sec))
+        now_iso = _utc_now_iso()
+        status_ph = ",".join("?" for _ in _LEASED_STATUSES)
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE tasks
+                       SET lease_until = ?,
+                           heartbeat_at = ?,
+                           updated_at = ?
+                     WHERE batch_id = ?
+                       AND status IN ({status_ph})
+                    """,
+                    (lease_until, now_ts, now_iso, bid, *_LEASED_STATUSES),
+                )
+                return int(cur.rowcount)
+
+    def reclaim_expired_leases(
+        self,
+        *,
+        now: float | None = None,
+        cfg: Any = None,
+    ) -> dict[str, Any]:
+        now_ts = time.time() if now is None else float(now)
+        now_iso = _utc_now_iso()
+        status_ph = ",".join("?" for _ in _LEASED_STATUSES)
+        reclaimed_ids: list[int] = []
+        retryable_count = 0
+        dead_letter_count = 0
+
+        with self._lock:
+            with self._conn:
+                expired_rows = self._conn.execute(
+                    f"""
+                    SELECT id, retry_count, max_retries, batch_id
+                      FROM tasks
+                     WHERE status IN ({status_ph})
+                       AND lease_until IS NOT NULL
+                       AND lease_until < ?
+                    """,
+                    (*_LEASED_STATUSES, now_ts),
+                ).fetchall()
+
+                for row in expired_rows:
+                    new_retry_count = int(row["retry_count"]) + 1
+                    max_retries = int(row["max_retries"])
+                    if new_retry_count > max_retries:
+                        new_status = TaskStatus.DEAD_LETTER.value
+                        due_at: float | None = None
+                        dead_letter_count += 1
+                    else:
+                        if cfg is not None:
+                            delay = float(
+                                compute_backoff_seconds(ErrorType.NETWORK_TIMEOUT, new_retry_count, cfg)
+                            )
+                        else:
+                            delay = min(3600.0, 30.0 * (2 ** max(0, new_retry_count - 1)))
+                        new_status = TaskStatus.FAILED_RETRYABLE.value
+                        due_at = now_ts + delay
+                        retryable_count += 1
+
+                    self._conn.execute(
+                        """
+                        UPDATE tasks
+                           SET status = ?,
+                               retry_count = ?,
+                               next_retry_at = ?,
+                               last_error_type = ?,
+                               last_error = ?,
+                               assigned_node = '',
+                               batch_id = NULL,
+                               lease_until = NULL,
+                               heartbeat_at = NULL,
+                               updated_at = ?
+                         WHERE id = ?
+                        """,
+                        (
+                            new_status,
+                            new_retry_count,
+                            due_at,
+                            ErrorType.NETWORK_TIMEOUT.value,
+                            "worker lease expired",
+                            now_iso,
+                            row["id"],
+                        ),
+                    )
+                    reclaimed_ids.append(int(row["id"]))
+
+                batch_cur = self._conn.execute(
+                    f"""
+                    UPDATE batches
+                       SET status = 'LEASE_EXPIRED'
+                     WHERE status = 'DISPATCHED'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM tasks t
+                            WHERE t.batch_id = batches.batch_id
+                              AND t.status IN ({status_ph})
+                       )
+                    """,
+                    _LEASED_STATUSES,
+                )
+                return {
+                    "reclaimed": len(reclaimed_ids),
+                    "reclaimed_task_ids": reclaimed_ids,
+                    "retryable": retryable_count,
+                    "dead_letter": dead_letter_count,
+                    "expired_batches": int(batch_cur.rowcount),
+                }
+
     def requeue_task_to_heavy(
         self,
         task_id: int,
@@ -961,6 +1544,8 @@ class QueueStore:
                            max_height = ?,
                            assigned_node = '',
                            batch_id = NULL,
+                           lease_until = NULL,
+                           heartbeat_at = NULL,
                            updated_at = ?
                      WHERE id = ?
                     """,
@@ -976,9 +1561,10 @@ class QueueStore:
                     ),
                 )
 
-    def recover_interrupted_state(self) -> dict[str, int]:
-        """Requeue tasks left in RUNNING_SG1, UPLOADING_SG1, or DISPATCHED_BOX after a crash/restart."""
-        now = _utc_now_iso()
+    def recover_interrupted_state(self, *, now: float | None = None) -> dict[str, int]:
+        """Requeue interrupted tasks, preserving unexpired DISPATCHED_ALTARE leases."""
+        now_ts = time.time() if now is None else float(now)
+        now_iso = _utc_now_iso()
         requeued_light = 0
         requeued_heavy = 0
         with self._lock:
@@ -987,11 +1573,14 @@ class QueueStore:
                     """
                     SELECT id, is_heavy, status FROM tasks
                      WHERE status IN (?, ?, ?)
+                        OR (status = ? AND (lease_until IS NULL OR lease_until < ?))
                     """,
                     (
                         TaskStatus.RUNNING_SG1.value,
                         TaskStatus.UPLOADING_SG1.value,
                         TaskStatus.DISPATCHED_BOX.value,
+                        TaskStatus.DISPATCHED_ALTARE.value,
+                        now_ts,
                     ),
                 ).fetchall()
                 for row in rows:
@@ -1007,13 +1596,27 @@ class QueueStore:
                            SET status = ?,
                                assigned_node = '',
                                batch_id = NULL,
+                               lease_until = NULL,
+                               heartbeat_at = NULL,
                                updated_at = ?
                          WHERE id = ?
                         """,
-                        (target, now, row["id"]),
+                        (target, now_iso, row["id"]),
                     )
                 self._conn.execute(
-                    "UPDATE batches SET status = 'INTERRUPTED' WHERE status = 'DISPATCHED'"
+                    """
+                    UPDATE batches
+                       SET status = 'INTERRUPTED'
+                     WHERE status = 'DISPATCHED'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM tasks t
+                            WHERE t.batch_id = batches.batch_id
+                              AND t.status = ?
+                              AND t.lease_until IS NOT NULL
+                              AND t.lease_until >= ?
+                       )
+                    """,
+                    (TaskStatus.DISPATCHED_ALTARE.value, now_ts),
                 )
         return {
             "requeued_light": requeued_light,
@@ -1127,6 +1730,8 @@ class QueueStore:
                                last_error = '',
                                assigned_node = '',
                                batch_id = NULL,
+                               lease_until = NULL,
+                               heartbeat_at = NULL,
                                updated_at = ?
                          WHERE id = ?
                         """,
@@ -1134,5 +1739,109 @@ class QueueStore:
                     )
                 return len(rows)
 
+    def get_node_stats(
+        self,
+        *,
+        altare_enabled: bool = False,
+        protected_accounts: set[str] | None = None,
+        altare_batch_max_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        prot_set = {_norm_username(u) for u in (protected_accounts or set()) if _norm_username(u)}
+        stats: dict[str, dict[str, int]] = {
+            "flexus": {"pending": 0, "running": 0, "completed": 0, "failed": 0},
+            "altare": {"pending": 0, "running": 0, "completed": 0, "failed": 0},
+            "box": {"pending": 0, "running": 0, "completed": 0, "failed": 0},
+        }
+        by_status = {status.value: 0 for status in TaskStatus}
 
-__all__ = ["QueueStore", "TaskStatus"]
+        def _node_for_assigned(assigned: str) -> str:
+            low = str(assigned or "").strip().lower()
+            if low == "altare" or low.startswith("altare"):
+                return "altare"
+            if low == "box" or low.startswith("box"):
+                return "box"
+            return "flexus"
+
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT t.status, t.task_kind, t.username, t.estimated_bytes, t.assigned_node,
+                       COALESCE(a.protected, 0) AS acct_protected,
+                       COALESCE(a.pinned_node, '') AS acct_pinned_node
+                  FROM tasks t
+                  LEFT JOIN accounts a ON a.username = t.username
+                """
+            ).fetchall()
+
+            for row in rows:
+                st = str(row["status"])
+                by_status[st] = by_status.get(st, 0) + 1
+                uname = _norm_username(row["username"])
+                is_prot = bool(row["acct_protected"]) or (uname in prot_set)
+                db_pin = str(row["acct_pinned_node"] or "").strip().lower()
+                assigned = str(row["assigned_node"] or "").strip().lower()
+                est_bytes = int(row["estimated_bytes"] or 0)
+
+                if st == TaskStatus.PENDING_LIGHT.value:
+                    if altare_enabled and row["task_kind"] == "tweet" and not is_prot and db_pin == "altare":
+                        stats["altare"]["pending"] += 1
+                    else:
+                        stats["flexus"]["pending"] += 1
+                elif st == TaskStatus.PENDING_HEAVY.value:
+                    oversized = (
+                        altare_batch_max_bytes is not None and est_bytes > int(altare_batch_max_bytes)
+                    )
+                    if is_prot or db_pin == "flexus" or (altare_enabled and oversized):
+                        stats["flexus"]["pending"] += 1
+                    elif altare_enabled:
+                        stats["altare"]["pending"] += 1
+                    else:
+                        stats["box"]["pending"] += 1
+                elif st in (TaskStatus.RUNNING_SG1.value, TaskStatus.UPLOADING_SG1.value):
+                    stats["flexus"]["running"] += 1
+                elif st == TaskStatus.DISPATCHED_ALTARE.value:
+                    stats["altare"]["running"] += 1
+                elif st == TaskStatus.DISPATCHED_BOX.value:
+                    stats["box"]["running"] += 1
+                elif st == TaskStatus.COMPLETED.value:
+                    stats[_node_for_assigned(assigned)]["completed"] += 1
+                elif st in (TaskStatus.FAILED_RETRYABLE.value, TaskStatus.DEAD_LETTER.value):
+                    if assigned:
+                        stats[_node_for_assigned(assigned)]["failed"] += 1
+                    elif altare_enabled and not is_prot and db_pin == "altare":
+                        stats["altare"]["failed"] += 1
+                    else:
+                        stats["flexus"]["failed"] += 1
+
+            completed_tweets_count = int(
+                self._conn.execute("SELECT COUNT(*) AS cnt FROM completed_tweets").fetchone()["cnt"]
+            )
+            account_count = int(
+                self._conn.execute("SELECT COUNT(*) AS cnt FROM accounts").fetchone()["cnt"]
+            )
+
+        return {
+            **stats,
+            "queue_totals": {
+                "total_tasks": sum(by_status.values()),
+                "completed_tweets": completed_tweets_count,
+                "accounts": account_count,
+                "pending": (
+                    by_status[TaskStatus.PENDING_LIGHT.value] + by_status[TaskStatus.PENDING_HEAVY.value]
+                ),
+                "running": (
+                    by_status[TaskStatus.RUNNING_SG1.value]
+                    + by_status[TaskStatus.UPLOADING_SG1.value]
+                    + by_status[TaskStatus.DISPATCHED_BOX.value]
+                    + by_status[TaskStatus.DISPATCHED_ALTARE.value]
+                ),
+                "completed": by_status[TaskStatus.COMPLETED.value],
+                "failed": (
+                    by_status[TaskStatus.FAILED_RETRYABLE.value] + by_status[TaskStatus.DEAD_LETTER.value]
+                ),
+                "by_status": by_status,
+            },
+        }
+
+
+__all__ = ["QueueStore", "TaskStatus", "compute_sticky_node"]
