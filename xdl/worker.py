@@ -8,6 +8,7 @@ import logging
 import shutil
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
@@ -20,6 +21,7 @@ from xdl.errors import (
     XdlError,
     classify_download_error,
     classify_drive_error,
+    is_disk_full_error,
 )
 from xdl.logging_setup import setup_logging
 from xdl.proxy_router import ProxyRouter
@@ -79,6 +81,14 @@ def _validate_uploaded_records(records: list[Any]) -> tuple[str, list[dict[str, 
     return primary_url, file_dicts, total_bytes
 
 
+def _check_worker_disk_headroom(cfg: AppConfig) -> tuple[bool, int]:
+    """Check whether worker temp_dir satisfies cfg.disk_min_free_mb."""
+    from xdl.downloader import check_disk_headroom
+
+    temp_dir = Path(cfg.temp_dir) if cfg.temp_dir else (Path(cfg.xdl_home) / "tmp")
+    return check_disk_headroom(temp_dir, cfg.disk_min_free_mb)
+
+
 def _classify_exception(
     exc: Exception,
     *,
@@ -87,6 +97,13 @@ def _classify_exception(
 ) -> tuple[ErrorType, str, int | None, bool]:
     if isinstance(exc, XdlError):
         return exc.error_type, redact_text(exc.message), exc.retry_after_sec, exc.permanent
+    if is_disk_full_error(exc):
+        return (
+            ErrorType.DISK_LOW,
+            redact_text(str(exc) or "Insufficient disk space (ENOSPC)"),
+            None,
+            False,
+        )
     raw = str(exc)
     if uploading:
         err_type, summary = classify_drive_error(raw)
@@ -110,7 +127,32 @@ def _process_single_tweet(
     downloader: Any,
     uploader: Any,
     emit: Callable[[dict[str, Any]], None],
+    cfg: AppConfig | None = None,
 ) -> bool:
+    if cfg is not None:
+        ok_disk, free_mb = _check_worker_disk_headroom(cfg)
+        if not ok_disk:
+            msg = redact_text(
+                f"Insufficient disk headroom on worker: {free_mb} MiB free < required {int(cfg.disk_min_free_mb)} MiB"
+            )
+            emit(
+                {
+                    "type": "tweet_failed",
+                    "batch_id": batch_id,
+                    "task_id": task_id,
+                    "tweet_id": tweet_id,
+                    "username": username,
+                    "tweet_url": tweet_url,
+                    "error_type": ErrorType.DISK_LOW.value,
+                    "error_message": msg,
+                    "retry_after_sec": None,
+                    "permanent": False,
+                    "skipped": True,
+                    "reassign": True,
+                }
+            )
+            return False
+
     stage_dir: Path | None = None
     uploading = False
     used_proxy = proxy_url is not None
@@ -192,7 +234,7 @@ def _execute_task(
     try:
         use_proxy = task.get("use_proxy")
         force_proxy = bool(use_proxy) if use_proxy is not None else None
-        proxy_url = proxy_router.resolve_proxy(username, force_proxy=force_proxy)
+        proxy_url = proxy_router.resolve_proxy(username, force_proxy=force_proxy, node=cfg.node_role)
     except Exception as exc:
         err_type, err_msg, retry_after, permanent = _classify_exception(
             exc, uploading=False, used_proxy=False
@@ -280,6 +322,7 @@ def _execute_task(
                 downloader=downloader,
                 uploader=uploader,
                 emit=emit,
+                cfg=cfg,
             )
             if ok:
                 succeeded += 1
@@ -317,6 +360,7 @@ def _execute_task(
         downloader=downloader,
         uploader=uploader,
         emit=emit,
+        cfg=cfg,
     )
 
 
@@ -365,31 +409,76 @@ def run_manifest(
     if not tasks:
         return 0
 
-    max_workers = max(1, min(int(cfg.box_worker_concurrency), len(tasks)))
+    def _emit_heartbeat() -> None:
+        _safe_emit(
+            {
+                "type": "heartbeat",
+                "batch_id": batch_id,
+                "node": cfg.node_role,
+                "ts": time.time(),
+            }
+        )
+
+    raw_hb_interval = manifest.get("heartbeat_interval_sec")
+    try:
+        if raw_hb_interval is not None:
+            hb_interval = float(raw_hb_interval)
+        elif (cfg.node_role or "").strip().lower() == "altare":
+            hb_interval = 30.0
+        else:
+            hb_interval = 0.0
+    except (TypeError, ValueError):
+        hb_interval = 0.0
+
+    manifest_conc = int(manifest.get("concurrency") or 0)
+    if manifest_conc > 0:
+        configured_conc = manifest_conc
+    elif (cfg.node_role or "").strip().lower() == "altare":
+        configured_conc = int(cfg.altare_concurrency)
+    else:
+        configured_conc = int(cfg.box_worker_concurrency)
+    max_workers = max(1, min(configured_conc, len(tasks)))
+
+    _emit_heartbeat()
+    stop_hb = threading.Event()
+    hb_thread: threading.Thread | None = None
+    if hb_interval > 0:
+        def _heartbeat_loop() -> None:
+            while not stop_hb.wait(hb_interval):
+                _emit_heartbeat()
+
+        hb_thread = threading.Thread(target=_heartbeat_loop, name=f"xdl-hb-{batch_id}", daemon=True)
+        hb_thread.start()
+
     all_ok = True
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = [
-            pool.submit(
-                _execute_task,
-                task,
-                batch_id=batch_id,
-                cfg=cfg,
-                proxy_router=proxy_router,
-                cookies_file=cookies_file,
-                downloader=downloader,
-                uploader=uploader,
-                probe_fn=probe_fn,
-                emit=_safe_emit,
-            )
-            for task in tasks
-        ]
-        for fut in as_completed(futures):
-            try:
-                if not fut.result():
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [
+                pool.submit(
+                    _execute_task,
+                    task,
+                    batch_id=batch_id,
+                    cfg=cfg,
+                    proxy_router=proxy_router,
+                    cookies_file=cookies_file,
+                    downloader=downloader,
+                    uploader=uploader,
+                    probe_fn=probe_fn,
+                    emit=_safe_emit,
+                )
+                for task in tasks
+            ]
+            for fut in as_completed(futures):
+                try:
+                    if not fut.result():
+                        all_ok = False
+                except Exception as exc:
                     all_ok = False
-            except Exception as exc:
-                all_ok = False
-                logger.error("Unhandled worker future exception: %s", redact_text(str(exc)))
+                    logger.error("Unhandled worker future exception: %s", redact_text(str(exc)))
+    finally:
+        stop_hb.set()
+        if hb_thread is not None:
+            hb_thread.join(timeout=2.0)
 
     return 0 if all_ok else 2
 
@@ -403,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cfg = load_config(env_path=args.env)
-    setup_logging(cfg, component="box-worker")
+    setup_logging(cfg, component=f"{cfg.node_role or 'box'}-worker")
 
     try:
         if args.batch_stdin:

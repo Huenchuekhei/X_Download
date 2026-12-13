@@ -23,8 +23,8 @@ logger = logging.getLogger("xdl.box_controller")
 
 
 @runtime_checkable
-class BoxDriver(Protocol):
-    """Driver interface for waking, sleeping, probing, and running batches on Box."""
+class RemoteWorkerDriver(Protocol):
+    """Driver interface for probing and running NDJSON batches on a remote worker."""
 
     def wake(self, timeout_sec: int) -> None: ...
 
@@ -40,6 +40,11 @@ class BoxDriver(Protocol):
         on_event: Callable[[dict[str, Any]], None],
         timeout_sec: int,
     ) -> int: ...
+
+
+@runtime_checkable
+class BoxDriver(RemoteWorkerDriver, Protocol):
+    """Driver interface for waking, sleeping, probing, and running batches on Box."""
 
 
 def _split_cli_command(cli_bin: str) -> list[str]:
@@ -135,13 +140,30 @@ def _stream_ndjson_process(
     stdin_thread.start()
     stderr_thread.start()
 
-    deadline = time.monotonic() + max(1.0, float(timeout_sec))
+    timeout_val = max(0.05, float(timeout_sec))
+    deadline = time.monotonic() + timeout_val
+    timed_out = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    watchdog = threading.Timer(timeout_val, _on_timeout)
+    watchdog.daemon = True
+    watchdog.start()
 
     try:
         if proc.stdout is not None:
             for raw_line in proc.stdout:
-                if time.monotonic() > deadline:
-                    proc.kill()
+                if timed_out.is_set() or time.monotonic() > deadline:
+                    timed_out.set()
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
                     raise BoxLifecycleError(
                         ErrorType.BOX_LIFECYCLE_ERROR,
                         f"{error_prefix}: batch timed out after {timeout_sec}s",
@@ -157,17 +179,38 @@ def _stream_ndjson_process(
                 if isinstance(event, dict):
                     on_event(event)
 
+        if timed_out.is_set():
+            try:
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            raise BoxLifecycleError(
+                ErrorType.BOX_LIFECYCLE_ERROR,
+                f"{error_prefix}: batch timed out after {timeout_sec}s",
+            )
+
         remaining = max(0.1, deadline - time.monotonic())
         try:
             rc = proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired as exc:
-            proc.kill()
+            timed_out.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
             proc.wait()
             raise BoxLifecycleError(
                 ErrorType.BOX_LIFECYCLE_ERROR,
                 f"{error_prefix}: batch timed out after {timeout_sec}s",
             ) from exc
+
+        if timed_out.is_set():
+            raise BoxLifecycleError(
+                ErrorType.BOX_LIFECYCLE_ERROR,
+                f"{error_prefix}: batch timed out after {timeout_sec}s",
+            )
     finally:
+        watchdog.cancel()
         stdin_thread.join(timeout=2.0)
         stderr_thread.join(timeout=2.0)
 
@@ -268,11 +311,29 @@ class SimularCliBoxDriver:
         )
 
 
-class SshBoxDriver:
-    """Reserved Box driver executing batches over SSH to BOX_SSH_USER@BOX_SSH_HOST."""
+class BaseSshWorkerDriver:
+    """Shared SSH worker driver supporting custom port/key, ping probes, and NDJSON exec_batch."""
 
-    def __init__(self, cfg: AppConfig) -> None:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        *,
+        ssh_host: str,
+        ssh_port: int = 22,
+        ssh_user: str = "root",
+        ssh_key_path: str = "",
+        remote_repo_dir: str = "/opt/X_Download",
+        remote_batch_script_rel: str = "deploy/box/run_batch.sh",
+        error_prefix: str = "SSH exec_batch",
+    ) -> None:
         self.cfg = cfg
+        self.ssh_host = (ssh_host or "").strip()
+        self.ssh_port = max(1, min(65535, int(ssh_port or 22)))
+        self.ssh_user = (ssh_user or "root").strip() or "root"
+        self.ssh_key_path = (ssh_key_path or "").strip()
+        self.remote_repo_dir = (remote_repo_dir or "/opt/X_Download").rstrip("/") or "/opt/X_Download"
+        self.remote_batch_script_rel = remote_batch_script_rel.lstrip("/")
+        self.error_prefix = error_prefix
 
     def _ssh_base_cmd(self) -> list[str]:
         cmd = [
@@ -284,11 +345,73 @@ class SshBoxDriver:
             "-o",
             "ConnectTimeout=15",
         ]
-        if self.cfg.box_ssh_key_path:
-            cmd.extend(["-i", str(self.cfg.box_ssh_key_path)])
-        target = f"{self.cfg.box_ssh_user}@{self.cfg.box_ssh_host}"
+        if self.ssh_port != 22:
+            cmd.extend(["-p", str(self.ssh_port)])
+        if self.ssh_key_path:
+            cmd.extend(["-i", str(self.ssh_key_path)])
+        target = f"{self.ssh_user}@{self.ssh_host}"
         cmd.append(target)
         return cmd
+
+    def wake(self, timeout_sec: int) -> None:
+        return None
+
+    def sleep(self) -> None:
+        return None
+
+    def status(self) -> str:
+        return "online" if self.ping() else "offline"
+
+    def ping(self, timeout_sec: int | None = None) -> bool:
+        if not self.ssh_host:
+            return False
+        probe_timeout = max(1, int(timeout_sec if timeout_sec is not None else 15))
+        cmd = [*self._ssh_base_cmd(), "true"]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=probe_timeout)
+            return res.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def exec_batch(
+        self,
+        manifest: dict[str, Any],
+        on_event: Callable[[dict[str, Any]], None],
+        timeout_sec: int,
+    ) -> int:
+        if not self.ssh_host:
+            raise BoxLifecycleError(
+                ErrorType.BOX_LIFECYCLE_ERROR,
+                f"{self.error_prefix}: SSH host is not configured",
+            )
+        remote_script = f"{self.remote_repo_dir}/{self.remote_batch_script_rel}"
+        remote_cmd = f"bash {shlex.quote(remote_script)}"
+        cmd = [*self._ssh_base_cmd(), remote_cmd]
+        stdin_payload = json.dumps(manifest, ensure_ascii=False) + "\n"
+        return _stream_ndjson_process(
+            cmd,
+            env=dict(os.environ),
+            stdin_payload=stdin_payload,
+            on_event=on_event,
+            timeout_sec=timeout_sec,
+            error_prefix=self.error_prefix,
+        )
+
+
+class SshBoxDriver(BaseSshWorkerDriver):
+    """Reserved Box driver executing batches over SSH to BOX_SSH_USER@BOX_SSH_HOST."""
+
+    def __init__(self, cfg: AppConfig) -> None:
+        super().__init__(
+            cfg,
+            ssh_host=cfg.box_ssh_host,
+            ssh_port=22,
+            ssh_user=cfg.box_ssh_user,
+            ssh_key_path=cfg.box_ssh_key_path,
+            remote_repo_dir=cfg.box_remote_repo_dir,
+            remote_batch_script_rel="deploy/box/run_batch.sh",
+            error_prefix="Box SSH exec_batch",
+        )
 
     def wake(self, timeout_sec: int) -> None:
         deadline = time.monotonic() + max(1, int(timeout_sec))
@@ -307,32 +430,38 @@ class SshBoxDriver:
     def status(self) -> str:
         return "running" if self.ping() else "sleeping"
 
-    def ping(self) -> bool:
-        cmd = [*self._ssh_base_cmd(), "true"]
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-            return res.returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            return False
+    def ping(self, timeout_sec: int | None = None) -> bool:
+        return super().ping(timeout_sec=20 if timeout_sec is None else timeout_sec)
 
-    def exec_batch(
-        self,
-        manifest: dict[str, Any],
-        on_event: Callable[[dict[str, Any]], None],
-        timeout_sec: int,
-    ) -> int:
-        repo_dir = (self.cfg.box_remote_repo_dir or "/opt/X_Download").rstrip("/")
-        remote_cmd = f"bash {shlex.quote(repo_dir + '/deploy/box/run_batch.sh')}"
-        cmd = [*self._ssh_base_cmd(), remote_cmd]
-        stdin_payload = json.dumps(manifest, ensure_ascii=False) + "\n"
-        return _stream_ndjson_process(
-            cmd,
-            env=dict(os.environ),
-            stdin_payload=stdin_payload,
-            on_event=on_event,
-            timeout_sec=timeout_sec,
-            error_prefix="Box SSH exec_batch",
+
+class AltareDriver(BaseSshWorkerDriver):
+    """Always-on remote SSH worker driver for Altare VPS."""
+
+    def __init__(self, cfg: AppConfig) -> None:
+        super().__init__(
+            cfg,
+            ssh_host=cfg.altare_ssh_host,
+            ssh_port=cfg.altare_ssh_port,
+            ssh_user=cfg.altare_ssh_user,
+            ssh_key_path=cfg.altare_ssh_key_path,
+            remote_repo_dir=cfg.altare_remote_repo_dir,
+            remote_batch_script_rel="deploy/altare/run_batch.sh",
+            error_prefix="Altare SSH exec_batch",
         )
+
+    def wake(self, timeout_sec: int) -> None:
+        return None
+
+    def sleep(self) -> None:
+        return None
+
+    def status(self) -> str:
+        return "online" if self.ping() else "offline"
+
+
+def create_altare_driver(cfg: AppConfig) -> AltareDriver:
+    """Instantiate the Altare remote SSH worker driver."""
+    return AltareDriver(cfg)
 
 
 class HttpBoxDriver:
@@ -657,10 +786,14 @@ class BoxController:
 
 
 __all__ = [
+    "AltareDriver",
+    "BaseSshWorkerDriver",
     "BoxController",
     "BoxDriver",
     "HttpBoxDriver",
+    "RemoteWorkerDriver",
     "SimularCliBoxDriver",
     "SshBoxDriver",
+    "create_altare_driver",
     "create_box_driver",
 ]

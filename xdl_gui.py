@@ -7,6 +7,7 @@ import argparse
 import collections
 import concurrent.futures
 import configparser
+import copy
 import ctypes
 import errno
 import getpass
@@ -30,7 +31,7 @@ import urllib.error
 import urllib.request
 import webbrowser
 import zipfile
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -1145,6 +1146,8 @@ class AppState:
         self._state_save_error: str | None = None
         self._last_save_err_log_mono: float = 0.0
         self._storage_usage_cache: tuple[float, dict] = (0.0, {})
+        self._worker_nodes_cache: tuple[float, tuple[str, bool], dict] = (0.0, ("", False), {})
+        self._worker_nodes_lock = threading.Lock()
         self.db_health: dict = {"ok": True, "checkedAt": "", "databases": {}}
         self.load()
         self.add_log("info", "XDL Web 工作台已就绪，支持 CLI 命令、实时日志与视频时长过滤")
@@ -1552,7 +1555,7 @@ class AppState:
             active = sum(1 for item in self.queue if item.get("status") == "active")
             waiting = sum(1 for item in self.queue if item.get("status") == "waiting")
             paused_disk_count = sum(1 for item in self.queue if item.get("status") == "paused_disk_full")
-            return {
+            snap = {
                 "queue": queue,
                 "failures": failures,
                 "pendingFailureCount": pending_failures,
@@ -1574,6 +1577,225 @@ class AppState:
                 "cmdHistory": list(self.cmd_history[-50:]),
                 "env": self.env_snapshot(),
             }
+        snap["workerNodes"] = self.get_worker_nodes_status(live_ping=False)
+        return snap
+
+    @staticmethod
+    def _parse_node_timestamp(raw: object) -> float | None:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        try:
+            val = float(text)
+            return val if val > 0 else None
+        except ValueError:
+            pass
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+
+    @classmethod
+    def _format_node_timestamp(cls, raw: object) -> str:
+        ts = cls._parse_node_timestamp(raw)
+        if ts is None:
+            return ""
+        return datetime.fromtimestamp(ts, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    def get_worker_nodes_status(self, *, live_ping: bool = False) -> dict:
+        from xdl.config import load_config  # type: ignore
+
+        cfg = load_config()
+        cache_key = (str(cfg.queue_db_path), bool(cfg.altare_enabled))
+        if not live_ping:
+            now_mono = time.monotonic()
+            with self._worker_nodes_lock:
+                cached_at, cached_key, cached_val = self._worker_nodes_cache
+            if cached_val and cached_key == cache_key and (now_mono - cached_at) < 2.0:
+                return copy.deepcopy(cached_val)
+
+        if not cfg.queue_db_path.is_file() and not cfg.altare_enabled:
+            result = {
+                "ok": True,
+                "altareEnabled": False,
+                "altarePaused": False,
+                "nodes": {
+                    "flexus": {
+                        "name": "flexus",
+                        "label": "Flexus 主控",
+                        "online": True,
+                        "status": "online",
+                        "lastHeartbeatAt": "",
+                        "counts": {"pending": 0, "running": 0, "completed": 0, "failed": 0},
+                    },
+                    "altare": {
+                        "name": "altare",
+                        "label": "Altare us-1",
+                        "enabled": False,
+                        "online": False,
+                        "status": "disabled",
+                        "dispatchPaused": False,
+                        "lastHeartbeatAt": "",
+                        "lastError": "",
+                        "counts": {"pending": 0, "running": 0, "completed": 0, "failed": 0},
+                    },
+                },
+                "queueTotals": {
+                    "total_tasks": 0,
+                    "completed_tweets": 0,
+                    "accounts": 0,
+                    "pending": 0,
+                    "running": 0,
+                    "completed": 0,
+                    "failed": 0,
+                    "by_status": {},
+                },
+            }
+            with self._worker_nodes_lock:
+                self._worker_nodes_cache = (time.monotonic(), cache_key, copy.deepcopy(result))
+            return result
+
+        from xdl.db import QueueStore  # type: ignore
+
+        store = QueueStore(cfg.queue_db_path)
+        try:
+            if live_ping and cfg.altare_enabled:
+                now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                ping_ok = False
+                ping_err = ""
+                try:
+                    from xdl.box_controller import create_altare_driver  # type: ignore
+                except ImportError as exc:
+                    ping_err = f"Altare driver unavailable: {exc}"
+                else:
+                    try:
+                        driver = create_altare_driver(cfg)
+                        try:
+                            ping_res = driver.ping(timeout_sec=5)
+                        except TypeError:
+                            ping_res = driver.ping()
+                        if isinstance(ping_res, dict):
+                            ping_ok = bool(ping_res.get("ok"))
+                            ping_err = str(ping_res.get("error") or "")
+                        else:
+                            ping_ok = bool(ping_res)
+                            if not ping_ok:
+                                ping_err = "SSH ping 失败"
+                    except Exception as exc:
+                        try:
+                            from xdl.redact import redact_text  # type: ignore
+                            ping_err = redact_text(str(exc))
+                        except Exception:
+                            ping_err = str(exc)
+
+                store.set_state("altare_status", "online" if ping_ok else "offline")
+                store.set_state("altare_last_ping_at", now_iso)
+                if ping_ok:
+                    store.set_state("altare_last_heartbeat_at", now_iso)
+                    store.set_state("altare_last_error", "")
+                else:
+                    store.set_state("altare_last_error", ping_err or "SSH ping 失败")
+
+            node_stats = store.get_node_stats(
+                altare_enabled=cfg.altare_enabled,
+                protected_accounts=cfg.protected_accounts,
+                altare_batch_max_bytes=cfg.altare_batch_max_bytes,
+            )
+            raw_alt_status = str(store.get_state("altare_status", "") or "").strip().lower()
+            raw_alt_hb = store.get_state("altare_last_heartbeat_at", "") or ""
+            raw_alt_ping = store.get_state("altare_last_ping_at", "") or ""
+            raw_alt_err = str(store.get_state("altare_last_error", "") or "")
+            raw_alt_paused = str(store.get_state("altare_dispatch_paused", "false") or "false").strip().lower()
+            raw_flex_hb = store.get_state("flexus_last_heartbeat_at", "") or ""
+        finally:
+            store.close()
+
+        paused_bool = raw_alt_paused in {"1", "true", "yes", "on"}
+        flex_hb = self._format_node_timestamp(raw_flex_hb)
+        alt_hb_ts = self._parse_node_timestamp(raw_alt_hb)
+        alt_ping_ts = self._parse_node_timestamp(raw_alt_ping)
+        latest_alt_ts = max((t for t in (alt_hb_ts, alt_ping_ts) if t is not None), default=None)
+        ttl_sec = max(180, int(cfg.altare_lease_sec))
+        if not cfg.altare_enabled:
+            alt_online = False
+            alt_status = "disabled"
+        else:
+            now_ts = time.time()
+            alt_online = (
+                raw_alt_status == "online"
+                and latest_alt_ts is not None
+                and (now_ts - latest_alt_ts) <= ttl_sec
+            )
+            alt_status = "online" if alt_online else "offline"
+
+        alt_hb = self._format_node_timestamp(raw_alt_hb)
+        if not alt_hb and alt_online:
+            alt_hb = self._format_node_timestamp(raw_alt_ping)
+
+        flex_raw = node_stats.get("flexus") or {}
+        alt_raw = node_stats.get("altare") or {}
+        result = {
+            "ok": True,
+            "altareEnabled": bool(cfg.altare_enabled),
+            "altarePaused": paused_bool,
+            "nodes": {
+                "flexus": {
+                    "name": "flexus",
+                    "label": "Flexus 主控",
+                    "online": True,
+                    "status": "online",
+                    "lastHeartbeatAt": flex_hb,
+                    "counts": {
+                        "pending": int(flex_raw.get("pending", 0)),
+                        "running": int(flex_raw.get("running", 0)),
+                        "completed": int(flex_raw.get("completed", 0)),
+                        "failed": int(flex_raw.get("failed", 0)),
+                    },
+                },
+                "altare": {
+                    "name": "altare",
+                    "label": "Altare us-1",
+                    "enabled": bool(cfg.altare_enabled),
+                    "online": alt_online,
+                    "status": alt_status,
+                    "dispatchPaused": paused_bool,
+                    "lastHeartbeatAt": alt_hb,
+                    "lastError": raw_alt_err,
+                    "counts": {
+                        "pending": int(alt_raw.get("pending", 0)),
+                        "running": int(alt_raw.get("running", 0)),
+                        "completed": int(alt_raw.get("completed", 0)),
+                        "failed": int(alt_raw.get("failed", 0)),
+                    },
+                },
+            },
+            "queueTotals": dict(node_stats.get("queue_totals") or {}),
+        }
+        with self._worker_nodes_lock:
+            self._worker_nodes_cache = (time.monotonic(), cache_key, copy.deepcopy(result))
+        return result
+
+    def set_altare_dispatch_paused(self, paused: bool) -> dict:
+        from xdl.config import load_config  # type: ignore
+        from xdl.db import QueueStore  # type: ignore
+
+        cfg = load_config()
+        paused_bool = bool(paused)
+        store = QueueStore(cfg.queue_db_path)
+        try:
+            store.set_state("altare_dispatch_paused", "true" if paused_bool else "false")
+        finally:
+            store.close()
+        with self._worker_nodes_lock:
+            self._worker_nodes_cache = (0.0, ("", False), {})
+        if paused_bool:
+            self.add_log("warn", "已暂停 Altare 新任务派单（不影响运行中 batch）")
+        else:
+            self.add_log("ok", "已恢复 Altare 任务派单")
+        return self.get_worker_nodes_status(live_ping=False)
 
     @staticmethod
     def _existing_probe_path(path: Path) -> Path:
@@ -8123,6 +8345,11 @@ class Handler(SimpleHTTPRequestHandler):
         if route == "/api/state":
             self._json(self.app.snapshot())
             return
+        if route == "/api/nodes":
+            ping_raw = (query.get("ping") or [""])[0].strip().lower()
+            live_ping = ping_raw in {"1", "true", "yes"}
+            self._json(self.app.get_worker_nodes_status(live_ping=live_ping))
+            return
         if route == "/api/shortcut/download":
             self._serve_shortcut_file(head_only=False)
             return
@@ -8488,6 +8715,10 @@ class Handler(SimpleHTTPRequestHandler):
                 result = self.app.resume_from_disk_pause()
                 status = 200 if result.get("ok") else 409
                 self._json({**result, "state": self.app.snapshot()}, status=status)
+            elif route == "/api/nodes/altare/pause":
+                paused = bool(payload.get("paused"))
+                result = self.app.set_altare_dispatch_paused(paused)
+                self._json({**result, "state": self.app.snapshot()})
             elif route == "/api/command":
                 result = self.app.execute_command(payload.get("command") or "")
                 status = 200 if result.get("ok") else 400

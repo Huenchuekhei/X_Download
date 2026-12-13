@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
-from xdl.box_controller import BoxController
+from xdl.box_controller import BoxController, RemoteWorkerDriver, create_altare_driver
 from xdl.config import AppConfig, load_config, materialize_cookies_file
 from xdl.db import QueueStore, TaskStatus
 from xdl.errors import (
@@ -149,6 +149,7 @@ class Scheduler:
         downloader: Any = None,
         uploader: Any = None,
         box_controller: BoxController | None = None,
+        altare_driver: RemoteWorkerDriver | None = None,
         probe_fn: Any = None,
         classify_fn: Any = None,
         time_fn: Callable[[], float] = time.time,
@@ -159,6 +160,7 @@ class Scheduler:
         self.proxy_router = proxy_router or ProxyRouter(cfg, store=self.store)
         self._downloader = downloader
         self._uploader = uploader
+        self._altare_driver = altare_driver
         self._probe_fn = probe_fn
         self._classify_fn = classify_fn
         self.time_fn = time_fn
@@ -169,6 +171,11 @@ class Scheduler:
             sleep_fn=sleep_fn,
             time_fn=time_fn,
         )
+
+    def _get_altare_driver(self) -> RemoteWorkerDriver:
+        if self._altare_driver is None:
+            self._altare_driver = create_altare_driver(self.cfg)
+        return self._altare_driver
 
     def _get_downloader(self) -> Any:
         if self._downloader is None:
@@ -271,18 +278,22 @@ class Scheduler:
             if existing is not None and not bool(existing.get("protected")):
                 self.store.upsert_account(prot_user, protected=True)
 
-        recovered = self.store.recover_interrupted_state()
+        now_ts = float(self.time_fn())
+        expired_reclaimed = self.store.reclaim_expired_leases(now=now_ts, cfg=self.cfg)
+        recovered = self.store.recover_interrupted_state(now=now_ts)
         self._sweep_temp_dir()
         orphan_slept = self.box_controller.ensure_orphan_asleep()
 
         logger.info(
-            "Startup recovery complete: synced_accounts=%d, recovered=%s, orphan_box_slept=%s",
+            "Startup recovery complete: synced_accounts=%d, expired_leases_reclaimed=%s, recovered=%s, orphan_box_slept=%s",
             synced_accounts,
+            expired_reclaimed,
             recovered,
             orphan_slept,
         )
         return {
             "synced_accounts": synced_accounts,
+            "expired_leases_reclaimed": expired_reclaimed,
             "recovered": recovered,
             "orphan_box_slept": orphan_slept,
         }
@@ -619,7 +630,20 @@ class Scheduler:
         worker_node = (self.cfg.node_role or "flexus").strip().lower() or "flexus"
         claimed: list[dict[str, Any]] = []
         for _ in range(limit):
-            task = self.store.claim_next_light_task(worker_node=worker_node, include_backfill=False)
+            if self.cfg.altare_enabled:
+                task = self.store.claim_next_light_task(
+                    worker_node=worker_node,
+                    include_backfill=False,
+                    exclude_altare_pinned=True,
+                    protected_accounts=self.cfg.protected_accounts,
+                    account_node_map=self.cfg.account_node_map,
+                    lease_sec=float(self.cfg.altare_lease_sec),
+                    now=now_ts,
+                    allow_flexus_only_heavy=(not self.cfg.box_enabled),
+                    altare_batch_max_bytes=int(self.cfg.altare_batch_max_bytes),
+                )
+            else:
+                task = self.store.claim_next_light_task(worker_node=worker_node, include_backfill=False)
             if task is None:
                 break
             claimed.append(task)
@@ -655,6 +679,430 @@ class Scheduler:
                 tweet_id,
                 redact_text(str(exc)),
             )
+
+    def probe_altare_health(self, *, now: float | None = None, force: bool = False) -> bool:
+        """Probe Altare SSH connectivity (throttled to 60s unless force=True) and record state."""
+        if not self.cfg.altare_enabled:
+            return False
+
+        now_ts = float(self.time_fn()) if now is None else float(now)
+        if not force:
+            last_ping_raw = self.store.get_state("altare_last_ping_at")
+            if last_ping_raw:
+                try:
+                    if (now_ts - float(last_ping_raw)) < 60.0:
+                        return (self.store.get_state("altare_status", "offline") or "offline") == "online"
+                except ValueError:
+                    pass
+
+        self.store.set_state("altare_last_ping_at", str(now_ts))
+        online = False
+        err_msg = ""
+        try:
+            online = bool(self._get_altare_driver().ping())
+            if not online:
+                err_msg = "Altare SSH ping returned False"
+        except Exception as exc:
+            online = False
+            err_msg = redact_text(str(exc))
+
+        if online:
+            self.store.set_state("altare_status", "online")
+            self.store.set_state("altare_last_heartbeat_at", str(now_ts))
+            self.store.set_state("altare_last_error", "")
+        else:
+            self.store.set_state("altare_status", "offline")
+            if err_msg:
+                self.store.set_state("altare_last_error", err_msg)
+        return online
+
+    def _has_altare_candidate_tasks(self, *, include_light_overflow: bool, now_ts: float) -> bool:
+        if not hasattr(self.store, "_conn") or not hasattr(self.store, "_lock"):
+            return True
+        max_bytes_val = max(1, int(self.cfg.altare_batch_max_bytes))
+        prot_set = {u.strip().lstrip("@").lower() for u in self.cfg.protected_accounts if u.strip().lstrip("@")}
+        node_map = {
+            k.strip().lstrip("@").lower(): str(v or "").strip().lower()
+            for k, v in (self.cfg.account_node_map or {}).items()
+            if k.strip().lstrip("@")
+        }
+        with self.store._lock:
+            rows = self.store._conn.execute(
+                """
+                SELECT t.status, t.username, t.estimated_bytes,
+                       COALESCE(a.protected, 0) AS acct_protected,
+                       COALESCE(a.pinned_node, '') AS acct_pinned_node
+                  FROM tasks t
+                  LEFT JOIN accounts a ON a.username = t.username
+                 WHERE t.status IN (?, ?)
+                   AND t.task_kind = 'tweet'
+                   AND (t.lease_until IS NULL OR t.lease_until < ?)
+                """,
+                (TaskStatus.PENDING_HEAVY.value, TaskStatus.PENDING_LIGHT.value, now_ts),
+            ).fetchall()
+        for row in rows:
+            uname = str(row["username"] or "").strip().lstrip("@").lower()
+            is_prot = bool(row["acct_protected"]) or (uname in prot_set)
+            if is_prot:
+                continue
+            db_pin = str(row["acct_pinned_node"] or "").strip().lower()
+            map_pin = node_map.get(uname, "")
+            if db_pin == "flexus" or map_pin == "flexus":
+                continue
+            if row["status"] == TaskStatus.PENDING_LIGHT.value and not (
+                include_light_overflow or db_pin == "altare" or map_pin == "altare"
+            ):
+                continue
+            if max(0, int(row["estimated_bytes"] or 0)) > max_bytes_val:
+                continue
+            return True
+        return False
+
+    def dispatch_altare_batch_if_ready(
+        self,
+        *,
+        now: float | None = None,
+        force: bool = False,
+    ) -> dict[str, Any] | None:
+        """Claim and stream a heavy/overflow batch to Altare over SSH with live lease heartbeats."""
+        if not self.cfg.altare_enabled:
+            return None
+
+        now_ts = float(self.time_fn()) if now is None else float(now)
+
+        if not force:
+            paused_raw = (self.store.get_state("altare_dispatch_paused", "") or "").strip().lower()
+            if paused_raw in {"1", "true", "yes", "on"}:
+                return None
+
+            for cooldown_key in ("x_cooldown_until", "altare_disk_low_until"):
+                raw_cd = self.store.get_state(cooldown_key)
+                if raw_cd:
+                    try:
+                        if float(raw_cd) > now_ts:
+                            return None
+                    except ValueError:
+                        pass
+
+        include_light_overflow = (not self._has_disk_headroom()) or (
+            self.store.count_pending_light_tweet_tasks() >= int(self.cfg.altare_light_overflow_threshold)
+        )
+
+        # Throttle idle/offline pings to 60s; if candidate tasks exist and Altare is not
+        # recently known offline, ping directly before claiming to avoid claiming for a dead worker.
+        if force:
+            if not self.probe_altare_health(now=now_ts, force=True):
+                return None
+        else:
+            has_candidates = self._has_altare_candidate_tasks(
+                include_light_overflow=include_light_overflow,
+                now_ts=now_ts,
+            )
+            if not has_candidates:
+                self.probe_altare_health(now=now_ts, force=False)
+                return None
+            recently_offline = False
+            if (self.store.get_state("altare_status", "") or "") == "offline":
+                last_ping_raw = self.store.get_state("altare_last_ping_at")
+                if last_ping_raw:
+                    try:
+                        recently_offline = (now_ts - float(last_ping_raw)) < 60.0
+                    except ValueError:
+                        recently_offline = False
+            if recently_offline:
+                return None
+            if not self.probe_altare_health(now=now_ts, force=True):
+                return None
+
+        batch_id, claimed_tasks, skipped_oversized = self.store.claim_batch_for_altare(
+            max_bytes=int(self.cfg.altare_batch_max_bytes),
+            max_tasks=int(self.cfg.altare_batch_max_tasks),
+            lease_sec=float(self.cfg.altare_lease_sec),
+            include_light_overflow=include_light_overflow,
+            protected_accounts=self.cfg.protected_accounts,
+            account_node_map=self.cfg.account_node_map,
+            now=now_ts,
+        )
+        for skipped in skipped_oversized:
+            logger.warning(
+                "Skipping oversized task %s (@%s, estimated_bytes=%s > altare_batch_max_bytes=%s); leaving for Flexus",
+                skipped.get("id"),
+                skipped.get("username"),
+                skipped.get("estimated_bytes", 0),
+                int(self.cfg.altare_batch_max_bytes),
+            )
+
+        if not claimed_tasks or batch_id is None:
+            return None
+
+        task_map: dict[int, dict[str, Any]] = {int(t["id"]): t for t in claimed_tasks}
+        handled_task_ids: set[int] = set()
+        manifest_tasks: list[dict[str, Any]] = []
+
+        for row in claimed_tasks:
+            kind = str(row.get("task_kind", "tweet")).strip().lower()
+            payload = row.get("payload") or {}
+            acct = self.store.get_account(row["username"]) or {}
+            item: dict[str, Any] = {
+                "task_id": int(row["id"]),
+                "task_type": "account_backfill" if kind == "backfill" else "tweet",
+                "username": row["username"],
+                "tweet_id": row.get("tweet_id", ""),
+                "tweet_url": row.get("tweet_url", ""),
+                "tweet_created_at": row.get("tweet_created_at", ""),
+                "use_proxy": False,
+                "media_type": payload.get("media_type") or acct.get("media_type") or self.cfg.default_media_type,
+                "max_duration": int(
+                    payload.get("max_duration")
+                    if payload.get("max_duration") is not None
+                    else (acct.get("max_duration") or self.cfg.default_max_duration or 0)
+                ),
+                "estimated_bytes": int(row.get("estimated_bytes", 0) or 0),
+            }
+            manifest_tasks.append(item)
+
+        manifest: dict[str, Any] = {
+            "batch_id": batch_id,
+            "tasks": manifest_tasks,
+            "concurrency": int(self.cfg.altare_concurrency),
+            "heartbeat_interval_sec": max(15, min(60, int(self.cfg.altare_lease_sec // 3))),
+        }
+
+        completed_tweets_count = 0
+        failed_tweets_count = 0
+        event_lock = threading.Lock()
+
+        def on_event(event: dict[str, Any]) -> None:
+            nonlocal completed_tweets_count, failed_tweets_count
+            etype = str(event.get("type", "")).strip()
+            with event_lock:
+                event_now = float(self.time_fn())
+                self.store.refresh_batch_lease(
+                    batch_id,
+                    lease_sec=float(self.cfg.altare_lease_sec),
+                    now=event_now,
+                )
+                self.store.set_state("altare_last_heartbeat_at", str(event_now))
+                self.store.set_state("altare_status", "online")
+
+                if etype == "heartbeat":
+                    return
+
+                if etype == "tweet_completed":
+                    raw_tid = event.get("task_id")
+                    tid_int = int(raw_tid) if raw_tid is not None else None
+                    username = str(event.get("username", "")).strip().lstrip("@").lower()
+                    tweet_id = str(event.get("tweet_id", "")).strip()
+                    drive_primary_url = str(event.get("drive_primary_url", "")).strip()
+                    files = list(event.get("files") or [])
+                    total_bytes = int(event.get("total_bytes", 0) or 0)
+
+                    if tid_int is not None and tid_int in task_map and task_map[tid_int].get("task_kind") == "tweet":
+                        target_task_id: int | None = tid_int
+                        handled_task_ids.add(tid_int)
+                    else:
+                        target_task_id = self.store.enqueue_tweet_task(
+                            username,
+                            tweet_id,
+                            tweet_url=str(event.get("tweet_url", "")),
+                            tweet_created_at=str(event.get("tweet_created_at", "")),
+                            is_heavy=True,
+                            heavy_reason="altare_backfill",
+                            estimated_bytes=total_bytes,
+                            max_retries=int(self.cfg.max_retries),
+                        )
+
+                    if target_task_id is not None:
+                        newly_completed = self.store.complete_tweet_task(
+                            target_task_id,
+                            drive_primary_url=drive_primary_url,
+                            files=files,
+                            total_bytes=total_bytes,
+                            completed_by="altare",
+                        )
+                        if newly_completed:
+                            self._sync_legacy_ledger_records(username, tweet_id, files)
+                            completed_tweets_count += 1
+
+                elif etype == "tweet_failed":
+                    raw_tid = event.get("task_id")
+                    tid_int = int(raw_tid) if raw_tid is not None else None
+                    err_raw = str(event.get("error_type", ErrorType.UNKNOWN.value))
+                    try:
+                        err_type = ErrorType(err_raw)
+                    except ValueError:
+                        err_type = ErrorType.UNKNOWN
+                    err_msg = redact_text(str(event.get("error_message", "")))
+                    retry_after = event.get("retry_after_sec")
+                    permanent = bool(event.get("permanent", False))
+
+                    if tid_int is not None and tid_int in task_map and task_map[tid_int].get("task_kind") == "tweet":
+                        if tid_int in handled_task_ids:
+                            return
+                        handled_task_ids.add(tid_int)
+                        target_task_id = tid_int
+                        retry_count = int(task_map[tid_int].get("retry_count", 0)) + 1
+                        username = str(task_map[tid_int].get("username", "")).strip().lstrip("@").lower()
+                        tweet_id = str(task_map[tid_int].get("tweet_id", "")).strip()
+                    else:
+                        username = str(event.get("username", "")).strip().lstrip("@").lower()
+                        tweet_id = str(event.get("tweet_id", "")).strip()
+                        if username and tweet_id:
+                            target_task_id = self.store.enqueue_tweet_task(
+                                username,
+                                tweet_id,
+                                tweet_url=str(event.get("tweet_url", "")),
+                                is_heavy=True,
+                                heavy_reason="altare_backfill",
+                                max_retries=int(self.cfg.max_retries),
+                            )
+                        elif tid_int is not None and tid_int in task_map:
+                            if tid_int in handled_task_ids:
+                                return
+                            handled_task_ids.add(tid_int)
+                            target_task_id = tid_int
+                        else:
+                            target_task_id = None
+                        retry_count = 1
+
+                    if err_type == ErrorType.DISK_LOW:
+                        permanent = False
+                        logger.warning(
+                            "Altare worker disk low on task %s (@%s, tweet_id=%s): %s",
+                            target_task_id,
+                            username,
+                            tweet_id,
+                            err_msg,
+                        )
+                        if event.get("skipped") or event.get("reassign"):
+                            self.store.set_state("altare_disk_low_until", str(event_now + 60.0))
+
+                    if target_task_id is not None:
+                        backoff_sec = compute_backoff_seconds(
+                            err_type,
+                            retry_count,
+                            self.cfg,
+                            retry_after_sec=retry_after,
+                        )
+                        fail_status = self.store.fail_task(
+                            target_task_id,
+                            error_type=err_type,
+                            error_message=err_msg,
+                            next_retry_at=event_now + backoff_sec,
+                            permanent=permanent,
+                        )
+                        if fail_status != TaskStatus.COMPLETED:
+                            failed_tweets_count += 1
+
+                    if err_type == ErrorType.RATE_LIMIT_429:
+                        cd = event_now + max(float(self.cfg.rate_limit_cooldown_sec), float(retry_after or 0))
+                        self.store.set_state("x_cooldown_until", str(cd))
+
+                elif etype == "backfill_completed":
+                    raw_tid = event.get("task_id")
+                    tid_int = int(raw_tid) if raw_tid is not None else None
+                    if tid_int is not None and tid_int in task_map and tid_int not in handled_task_ids:
+                        handled_task_ids.add(tid_int)
+                        self.store.complete_backfill_task(
+                            tid_int,
+                            last_tweet_id=event.get("last_tweet_id"),
+                            mark_completed=bool(event.get("mark_completed", True)),
+                        )
+
+                elif etype == "backfill_failed":
+                    raw_tid = event.get("task_id")
+                    tid_int = int(raw_tid) if raw_tid is not None else None
+                    if tid_int is not None and tid_int in task_map and tid_int not in handled_task_ids:
+                        handled_task_ids.add(tid_int)
+                        err_raw = str(event.get("error_type", ErrorType.UNKNOWN.value))
+                        try:
+                            err_type = ErrorType(err_raw)
+                        except ValueError:
+                            err_type = ErrorType.UNKNOWN
+                        retry_count = int(task_map[tid_int].get("retry_count", 0)) + 1
+                        retry_after = event.get("retry_after_sec")
+                        backoff_sec = compute_backoff_seconds(
+                            err_type,
+                            retry_count,
+                            self.cfg,
+                            retry_after_sec=retry_after,
+                        )
+                        self.store.fail_task(
+                            tid_int,
+                            error_type=err_type,
+                            error_message=redact_text(str(event.get("error_message", ""))),
+                            next_retry_at=event_now + backoff_sec,
+                            permanent=bool(event.get("permanent", False)),
+                        )
+
+        batch_ok = True
+        batch_error = ""
+        exit_code: int | None = None
+        driver = self._get_altare_driver()
+        try:
+            exit_code = driver.exec_batch(
+                manifest,
+                on_event,
+                int(self.cfg.altare_batch_timeout_sec),
+            )
+            if exit_code == 255:
+                batch_ok = False
+                batch_error = "Altare SSH disconnected (exit code 255)"
+            elif exit_code not in (0, 2):
+                batch_ok = False
+                batch_error = f"Altare worker exited with unexpected code {exit_code}"
+        except Exception as exc:
+            batch_ok = False
+            batch_error = redact_text(str(exc))
+            logger.error("Altare batch %s failed: %s", batch_id, batch_error)
+
+        unhandled_ids = [tid for tid in task_map if tid not in handled_task_ids]
+
+        if not batch_ok:
+            self.store.set_state("altare_status", "offline")
+            self.store.set_state("altare_last_error", batch_error)
+            if hasattr(self.store, "_conn") and hasattr(self.store, "_lock"):
+                with self.store._lock:
+                    with self.store._conn:
+                        self.store._conn.execute(
+                            "UPDATE batches SET status = 'INTERRUPTED' WHERE batch_id = ?",
+                            (batch_id,),
+                        )
+        else:
+            self.store.set_state("altare_status", "online")
+            self.store.set_state("altare_last_error", "")
+            end_now = float(self.time_fn())
+            for tid in unhandled_ids:
+                retry_count = int(task_map[tid].get("retry_count", 0)) + 1
+                backoff_sec = compute_backoff_seconds(ErrorType.UNKNOWN, retry_count, self.cfg)
+                self.store.fail_task(
+                    tid,
+                    error_type=ErrorType.UNKNOWN,
+                    error_message="Altare batch exited cleanly without task result",
+                    next_retry_at=end_now + backoff_sec,
+                    permanent=False,
+                )
+            if hasattr(self.store, "_conn") and hasattr(self.store, "_lock"):
+                final_batch_status = "COMPLETED" if not unhandled_ids else "PARTIAL"
+                now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                with self.store._lock:
+                    with self.store._conn:
+                        self.store._conn.execute(
+                            "UPDATE batches SET status = ?, completed_at = ? WHERE batch_id = ?",
+                            (final_batch_status, now_iso, batch_id),
+                        )
+
+        return {
+            "batch_id": batch_id,
+            "ok": batch_ok,
+            "error": batch_error,
+            "dispatched": len(claimed_tasks),
+            "completed_tweets": completed_tweets_count,
+            "failed_tweets": failed_tweets_count,
+            "unhandled": len(unhandled_ids),
+            "skipped_oversized": len(skipped_oversized),
+            "exit_code": exit_code,
+        }
 
     def dispatch_heavy_batch_if_ready(
         self,
@@ -896,9 +1344,11 @@ class Scheduler:
         }
 
     def run_tick(self, *, now: float | None = None) -> dict[str, Any]:
-        """Execute a single scheduler tick: retries, due incremental sync, light pool, heavy batch, keepalive."""
+        """Execute a single scheduler tick: lease reclaim, retries, due sync, Altare, light pool, Box, keepalive."""
         now_ts = float(self.time_fn()) if now is None else float(now)
+        self.store.set_state("flexus_last_heartbeat_at", str(now_ts))
 
+        reclaimed_leases = self.store.reclaim_expired_leases(now=now_ts, cfg=self.cfg)
         promoted = self.store.promote_due_retries(now=now_ts)
 
         next_sync_raw = self.store.get_state("next_incremental_sync_at")
@@ -915,6 +1365,10 @@ class Scheduler:
             sync_result = self.run_incremental_sync(now=now_ts)
             sync_round_just_finished = not bool(sync_result.get("skipped"))
 
+        altare_result: dict[str, Any] | None = None
+        if self.cfg.altare_enabled:
+            altare_result = self.dispatch_altare_batch_if_ready(now=now_ts)
+
         light_dispatched = self.dispatch_light_tasks(now=now_ts)
         heavy_result = self.dispatch_heavy_batch_if_ready(
             now=now_ts,
@@ -924,8 +1378,10 @@ class Scheduler:
 
         return {
             "now": now_ts,
+            "reclaimed_leases": reclaimed_leases,
             "promoted_retries": promoted,
             "sync_result": sync_result,
+            "altare_result": altare_result,
             "light_dispatched": light_dispatched,
             "heavy_result": heavy_result,
             "keepalive_result": keepalive_result,
