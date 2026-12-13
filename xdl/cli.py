@@ -128,6 +128,15 @@ def build_parser() -> argparse.ArgumentParser:
     ka_parser = box_sub.add_parser("keepalive", help="Check/run 14-day Box anti-deletion keepalive")
     ka_parser.add_argument("--force", action="store_true", help="Force keepalive wake/ping/sleep now")
 
+    # altare status|ping|pause|resume|flush
+    altare_parser = sub.add_parser("altare", help="Control and inspect Altare remote worker")
+    altare_sub = altare_parser.add_subparsers(dest="altare_cmd", required=True)
+    altare_sub.add_parser("status", help="Show Altare status and configuration")
+    altare_sub.add_parser("ping", help="Probe Altare SSH connectivity")
+    altare_sub.add_parser("pause", help="Pause Altare batch dispatch")
+    altare_sub.add_parser("resume", help="Resume Altare batch dispatch")
+    altare_sub.add_parser("flush", help="Force flush a batch to Altare now")
+
     return parser
 
 
@@ -151,6 +160,9 @@ def _handle_command(
             "box_total_awake_seconds_month": store.get_state("box_total_awake_seconds_month", "0"),
             "next_incremental_sync_at": store.get_state("next_incremental_sync_at", ""),
             "x_cooldown_until": store.get_state("x_cooldown_until", ""),
+            "flexus_last_heartbeat_at": store.get_state("flexus_last_heartbeat_at", ""),
+            "altare_status": store.get_state("altare_status", "unknown"),
+            "altare_disk_low_until": store.get_state("altare_disk_low_until", ""),
         }
         node_info = {
             "node_role": cfg.node_role,
@@ -163,8 +175,42 @@ def _handle_command(
             "box_enabled": bool(cfg.box_enabled),
             "box_driver": cfg.box_driver,
             "box_token_configured": bool(cfg.box_token),
+            "altare_enabled": bool(cfg.altare_enabled),
         }
-        return 0, {"node": node_info, "queue": summary, "state": box_state}
+        altare_paused = (store.get_state("altare_dispatch_paused", "false") or "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        altare_info = {
+            "enabled": bool(cfg.altare_enabled),
+            "ssh_host": cfg.altare_ssh_host,
+            "ssh_port": int(cfg.altare_ssh_port),
+            "ssh_user": cfg.altare_ssh_user,
+            "concurrency": int(cfg.altare_concurrency),
+            "batch_max_bytes": int(cfg.altare_batch_max_bytes),
+            "batch_max_tasks": int(cfg.altare_batch_max_tasks),
+            "lease_sec": int(cfg.altare_lease_sec),
+            "status": store.get_state("altare_status", "unknown"),
+            "dispatch_paused": altare_paused,
+            "last_ping_at": store.get_state("altare_last_ping_at", ""),
+            "last_heartbeat_at": store.get_state("altare_last_heartbeat_at", ""),
+            "last_error": store.get_state("altare_last_error", ""),
+            "disk_low_until": store.get_state("altare_disk_low_until", ""),
+        }
+        nodes_stats = store.get_node_stats(
+            altare_enabled=bool(cfg.altare_enabled),
+            protected_accounts=cfg.protected_accounts,
+            altare_batch_max_bytes=int(cfg.altare_batch_max_bytes),
+        )
+        return 0, {
+            "node": node_info,
+            "queue": summary,
+            "state": box_state,
+            "altare": altare_info,
+            "nodes": nodes_stats,
+        }
 
     if cmd == "account":
         if args.account_cmd == "add":
@@ -258,6 +304,47 @@ def _handle_command(
             else:
                 res = box_ctrl.check_and_run_keepalive()
             return (0 if res.get("ok", True) else 1), res
+
+    if cmd == "altare":
+        if args.altare_cmd == "status":
+            paused = (store.get_state("altare_dispatch_paused", "false") or "false").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+            return 0, {
+                "enabled": bool(cfg.altare_enabled),
+                "ssh_host": cfg.altare_ssh_host,
+                "ssh_port": int(cfg.altare_ssh_port),
+                "ssh_user": cfg.altare_ssh_user,
+                "altare_status": store.get_state("altare_status", "unknown"),
+                "dispatch_paused": paused,
+                "altare_last_ping_at": store.get_state("altare_last_ping_at", ""),
+                "altare_last_heartbeat_at": store.get_state("altare_last_heartbeat_at", ""),
+                "altare_last_error": store.get_state("altare_last_error", ""),
+                "altare_disk_low_until": store.get_state("altare_disk_low_until", ""),
+                "flexus_last_heartbeat_at": store.get_state("flexus_last_heartbeat_at", ""),
+            }
+        if args.altare_cmd == "ping":
+            online = scheduler.probe_altare_health(force=True)
+            return (0 if online else 1), {
+                "ok": online,
+                "enabled": bool(cfg.altare_enabled),
+                "altare_status": store.get_state("altare_status", "offline" if not online else "online"),
+                "altare_last_error": store.get_state("altare_last_error", ""),
+            }
+        if args.altare_cmd == "pause":
+            store.set_state("altare_dispatch_paused", "true")
+            return 0, {"ok": True, "dispatch_paused": True}
+        if args.altare_cmd == "resume":
+            store.set_state("altare_dispatch_paused", "false")
+            return 0, {"ok": True, "dispatch_paused": False}
+        if args.altare_cmd == "flush":
+            res = scheduler.dispatch_altare_batch_if_ready(force=True)
+            if res is None:
+                return 0, {"flushed": False, "reason": "no_eligible_tasks_or_altare_unavailable"}
+            return (0 if res.get("ok", True) else 2), res
 
     return 1, {"error": f"Unknown command: {cmd}"}
 
