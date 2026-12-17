@@ -586,7 +586,7 @@ class BoxLifecycleTests(unittest.TestCase):
         # Tick 1 at t0: syncs alice (5 light) + newbie (1 backfill in PENDING_HEAVY), dispatches <=2 light
         t0 = 1_700_000_000.0
         self.clock.now = t0
-        tick1 = scheduler.run_tick(now=t0)
+        tick1 = scheduler.run_tick(now=t0, async_sync=False)
         self.assertEqual(probe_calls, ["alice"])
         self.assertEqual(tick1["light_dispatched"], 2)
         self.assertLessEqual(peak_workers, 2)
@@ -645,7 +645,7 @@ class BoxLifecycleTests(unittest.TestCase):
 
         # At t0 + 6h: incremental sync triggers again
         self.clock.now = t0 + 6 * 3600
-        tick_6h = scheduler.run_tick(now=self.clock.now)
+        tick_6h = scheduler.run_tick(now=self.clock.now, async_sync=False)
         self.assertIsNotNone(tick_6h["sync_result"])
         self.assertEqual(probe_calls, ["alice", "alice"])
 

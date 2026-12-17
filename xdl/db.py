@@ -150,6 +150,11 @@ class QueueStore:
                         last_tweet_id TEXT NOT NULL DEFAULT '',
                         last_synced_at TEXT NOT NULL DEFAULT '',
                         pinned_node TEXT NOT NULL DEFAULT '',
+                        consecutive_probe_failures INTEGER NOT NULL DEFAULT 0,
+                        last_probe_error_type TEXT NOT NULL DEFAULT '',
+                        last_probe_error TEXT NOT NULL DEFAULT '',
+                        disabled_reason TEXT NOT NULL DEFAULT '',
+                        disabled_at TEXT NOT NULL DEFAULT '',
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     );
@@ -232,6 +237,11 @@ class QueueStore:
                 self._ensure_column("tasks", "heartbeat_at", "REAL")
                 self._ensure_column("tasks", "source", "TEXT NOT NULL DEFAULT 'monitor'")
                 self._ensure_column("accounts", "pinned_node", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column("accounts", "consecutive_probe_failures", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column("accounts", "last_probe_error_type", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column("accounts", "last_probe_error", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column("accounts", "disabled_reason", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column("accounts", "disabled_at", "TEXT NOT NULL DEFAULT ''")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_tasks_lease_until ON tasks(status, lease_until)"
                 )
@@ -306,27 +316,54 @@ class QueueStore:
                     new_max_duration = (
                         int(max_duration) if max_duration is not None else existing["max_duration"]
                     )
-                    self._conn.execute(
-                        """
-                        UPDATE accounts
-                           SET display_name = ?,
-                               protected = ?,
-                               enabled = ?,
-                               media_type = ?,
-                               max_duration = ?,
-                               updated_at = ?
-                         WHERE username = ?
-                        """,
-                        (
-                            new_display,
-                            new_protected,
-                            new_enabled,
-                            new_media_type,
-                            new_max_duration,
-                            now,
-                            norm,
-                        ),
-                    )
+                    if enabled is True:
+                        self._conn.execute(
+                            """
+                            UPDATE accounts
+                               SET display_name = ?,
+                                   protected = ?,
+                                   enabled = 1,
+                                   media_type = ?,
+                                   max_duration = ?,
+                                   consecutive_probe_failures = 0,
+                                   last_probe_error_type = '',
+                                   last_probe_error = '',
+                                   disabled_reason = '',
+                                   disabled_at = '',
+                                   updated_at = ?
+                             WHERE username = ?
+                            """,
+                            (
+                                new_display,
+                                new_protected,
+                                new_media_type,
+                                new_max_duration,
+                                now,
+                                norm,
+                            ),
+                        )
+                    else:
+                        self._conn.execute(
+                            """
+                            UPDATE accounts
+                               SET display_name = ?,
+                                   protected = ?,
+                                   enabled = ?,
+                                   media_type = ?,
+                                   max_duration = ?,
+                                   updated_at = ?
+                             WHERE username = ?
+                            """,
+                            (
+                                new_display,
+                                new_protected,
+                                new_enabled,
+                                new_media_type,
+                                new_max_duration,
+                                now,
+                                norm,
+                            ),
+                        )
                 row = self._conn.execute("SELECT * FROM accounts WHERE username = ?", (norm,)).fetchone()
                 return _row_to_dict(row) or {}
 
@@ -338,6 +375,13 @@ class QueueStore:
                 ).fetchall()
             else:
                 rows = self._conn.execute("SELECT * FROM accounts ORDER BY username ASC").fetchall()
+            return [_row_to_dict(r) for r in rows if r is not None]
+
+    def list_disabled_accounts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM accounts WHERE enabled = 0 ORDER BY username ASC"
+            ).fetchall()
             return [_row_to_dict(r) for r in rows if r is not None]
 
     def get_account(self, username: str) -> dict[str, Any] | None:
@@ -444,11 +488,168 @@ class QueueStore:
                     UPDATE accounts
                        SET last_tweet_id = ?,
                            last_synced_at = ?,
+                           consecutive_probe_failures = 0,
+                           last_probe_error_type = '',
+                           last_probe_error = '',
                            updated_at = ?
                      WHERE username = ?
                     """,
                     (new_tweet_id, new_synced, now, norm),
                 )
+
+    def record_account_probe_failure(
+        self,
+        username: str,
+        *,
+        error_type: ErrorType | str,
+        error_message: str,
+        threshold: int = 3,
+        is_protected: bool = False,
+    ) -> dict[str, Any]:
+        """Increment consecutive unavailable-probe failures and auto-disable non-protected accounts at threshold."""
+        norm = _norm_username(username)
+        if not norm:
+            raise ValueError("username must not be empty")
+        err_val = error_type.value if isinstance(error_type, ErrorType) else str(error_type)
+        safe_msg = redact_text(error_message or "")[:300]
+        now = _utc_now_iso()
+        limit = max(0, int(threshold))
+
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute(
+                    "SELECT * FROM accounts WHERE username = ?", (norm,)
+                ).fetchone()
+                if row is None:
+                    return {
+                        "username": norm,
+                        "consecutive_probe_failures": 0,
+                        "auto_disabled": False,
+                        "protected_skipped": False,
+                        "enabled": True,
+                        "disabled_reason": "",
+                    }
+
+                acct_protected = bool(row["protected"]) or bool(is_protected)
+                if acct_protected:
+                    self._conn.execute(
+                        """
+                        UPDATE accounts
+                           SET consecutive_probe_failures = 0,
+                               last_probe_error_type = ?,
+                               last_probe_error = ?,
+                               updated_at = ?
+                         WHERE username = ?
+                        """,
+                        (err_val, safe_msg, now, norm),
+                    )
+                    return {
+                        "username": norm,
+                        "consecutive_probe_failures": 0,
+                        "auto_disabled": False,
+                        "protected_skipped": True,
+                        "enabled": bool(row["enabled"]),
+                        "disabled_reason": str(row["disabled_reason"] or ""),
+                    }
+
+                new_count = int(row["consecutive_probe_failures"] or 0) + 1
+                should_disable = limit > 0 and new_count >= limit
+                if should_disable:
+                    reason = f"auto_disabled ({err_val}): {safe_msg}" if safe_msg else f"auto_disabled ({err_val})"
+                    self._conn.execute(
+                        """
+                        UPDATE accounts
+                           SET consecutive_probe_failures = ?,
+                               last_probe_error_type = ?,
+                               last_probe_error = ?,
+                               enabled = 0,
+                               disabled_reason = ?,
+                               disabled_at = ?,
+                               updated_at = ?
+                         WHERE username = ?
+                        """,
+                        (new_count, err_val, safe_msg, reason, now, now, norm),
+                    )
+                    return {
+                        "username": norm,
+                        "consecutive_probe_failures": new_count,
+                        "auto_disabled": True,
+                        "protected_skipped": False,
+                        "enabled": False,
+                        "disabled_reason": reason,
+                    }
+
+                self._conn.execute(
+                    """
+                    UPDATE accounts
+                       SET consecutive_probe_failures = ?,
+                           last_probe_error_type = ?,
+                           last_probe_error = ?,
+                           updated_at = ?
+                     WHERE username = ?
+                    """,
+                    (new_count, err_val, safe_msg, now, norm),
+                )
+                return {
+                    "username": norm,
+                    "consecutive_probe_failures": new_count,
+                    "auto_disabled": False,
+                    "protected_skipped": False,
+                    "enabled": bool(row["enabled"]),
+                    "disabled_reason": str(row["disabled_reason"] or ""),
+                }
+
+    def set_account_enabled(
+        self,
+        username: str,
+        enabled: bool,
+        *,
+        reason: str = "",
+    ) -> dict[str, Any] | None:
+        """Manually enable or disable an account and reset failure counters when re-enabling."""
+        norm = _norm_username(username)
+        if not norm:
+            return None
+        now = _utc_now_iso()
+        with self._lock:
+            with self._conn:
+                existing = self._conn.execute(
+                    "SELECT * FROM accounts WHERE username = ?", (norm,)
+                ).fetchone()
+                if existing is None:
+                    return None
+                if enabled:
+                    self._conn.execute(
+                        """
+                        UPDATE accounts
+                           SET enabled = 1,
+                               consecutive_probe_failures = 0,
+                               last_probe_error_type = '',
+                               last_probe_error = '',
+                               disabled_reason = '',
+                               disabled_at = '',
+                               updated_at = ?
+                         WHERE username = ?
+                        """,
+                        (now, norm),
+                    )
+                else:
+                    safe_reason = redact_text(reason or "").strip() or "manual_disabled"
+                    self._conn.execute(
+                        """
+                        UPDATE accounts
+                           SET enabled = 0,
+                               disabled_reason = ?,
+                               disabled_at = ?,
+                               updated_at = ?
+                         WHERE username = ?
+                        """,
+                        (safe_reason, now, now, norm),
+                    )
+                row = self._conn.execute(
+                    "SELECT * FROM accounts WHERE username = ?", (norm,)
+                ).fetchone()
+                return _row_to_dict(row)
 
     # ------------------------------------------------------------------
     # Completed tweets
@@ -1854,10 +2055,15 @@ class QueueStore:
             account_count = int(
                 self._conn.execute("SELECT COUNT(*) AS cnt FROM accounts").fetchone()["cnt"]
             )
+            disabled_account_count = int(
+                self._conn.execute("SELECT COUNT(*) AS cnt FROM accounts WHERE enabled = 0").fetchone()["cnt"]
+            )
             return {
                 "total_tasks": sum(by_status.values()),
                 "completed_tweets": completed_count,
                 "accounts": account_count,
+                "enabled_accounts": max(0, account_count - disabled_account_count),
+                "disabled_accounts": disabled_account_count,
                 "by_status": by_status,
             }
 

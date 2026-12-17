@@ -34,6 +34,17 @@ class ErrorType(str, Enum):
 PERMANENT_ERROR_TYPES: frozenset[ErrorType] = frozenset({ErrorType.NOT_FOUND_404})
 
 _RETRY_AFTER_RE = re.compile(r"retry[-_\s]*after\s*[:=]\s*(\d+)", re.IGNORECASE)
+_WAITING_RATE_LIMIT_RE = re.compile(
+    r"waiting\s+(?:for\s+)?(\d+)\s*(?:s|sec|secs|second|seconds)\b.*rate[\s_-]*limit",
+    re.IGNORECASE | re.DOTALL,
+)
+_SUSPENDED_ACCOUNT_RE = re.compile(
+    r"\buser\b[^.\n]{0,60}\bis\s+suspended\b|"
+    r"\baccount\s+(?:is\s+|has\s+been\s+)?suspended\b|"
+    r"\bsuspended\s+account\b|"
+    r"\baccount\s+suspended\b",
+    re.IGNORECASE,
+)
 _DISK_FULL_RE = re.compile(
     r"\berrno\s*28\b|"
     r"\benospc\b|"
@@ -125,7 +136,8 @@ class BoxLifecycleError(XdlError):
 
 
 def _parse_retry_after(text: str) -> int | None:
-    match = _RETRY_AFTER_RE.search(text or "")
+    raw = text or ""
+    match = _RETRY_AFTER_RE.search(raw) or _WAITING_RATE_LIMIT_RE.search(raw)
     if not match:
         return None
     try:
@@ -133,6 +145,16 @@ def _parse_retry_after(text: str) -> int | None:
         return val if val > 0 else None
     except ValueError:
         return None
+
+
+def is_account_unavailable_error(error_type: ErrorType, error_message: str = "") -> bool:
+    """Return True when a probe failure indicates the account itself is suspended or nonexistent."""
+    if error_type != ErrorType.NOT_FOUND_404:
+        return False
+    lower = (error_message or "").lower()
+    if "no status found" in lower or "status deleted" in lower:
+        return False
+    return True
 
 
 def classify_download_error(text: str, *, used_proxy: bool = False) -> tuple[ErrorType, str, int | None]:
@@ -148,8 +170,9 @@ def classify_download_error(text: str, *, used_proxy: bool = False) -> tuple[Err
     if (
         "429" in lower
         or "too many requests" in lower
-        or "rate limit exceeded" in lower
-        or "ratelimitexceeded" in lower
+        or "rate limit" in lower
+        or "rate-limit" in lower
+        or "ratelimit" in lower
     ):
         return ErrorType.RATE_LIMIT_429, summary, retry_after
 
@@ -164,6 +187,7 @@ def classify_download_error(text: str, *, used_proxy: bool = False) -> tuple[Err
         or "status deleted" in lower
         or "account has been suspended" in lower
         or "has been suspended" in lower
+        or bool(_SUSPENDED_ACCOUNT_RE.search(redacted))
     ):
         return ErrorType.NOT_FOUND_404, summary, None
 
@@ -316,5 +340,6 @@ __all__ = [
     "classify_download_error",
     "classify_drive_error",
     "compute_backoff_seconds",
+    "is_account_unavailable_error",
     "is_disk_full_error",
 ]

@@ -218,11 +218,19 @@ def estimate_media_bytes(
     return 0
 
 
+def _coerce_subprocess_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
+
+
 def _invoke_runner(
     runner: Callable[..., Any] | None,
     cmd: list[str],
     env: dict[str, str],
-    timeout_sec: int = 180,
+    timeout_sec: int = 60,
 ) -> tuple[int, str, str]:
     if runner is None:
         proc = subprocess.run(
@@ -522,6 +530,7 @@ def probe_account_incremental(
     proxy_url: str | None = None,
     cookies_file: Path | str | None = None,
     limit: int = 0,
+    timeout_sec: int | None = None,
     runner: Callable[..., Any] | None = None,
 ) -> list[ProbedTweet]:
     """Run gallery-dl --dump-json for an account, following Queue stubs and stopping after consecutive completed tweets."""
@@ -552,6 +561,7 @@ def probe_account_incremental(
         "replies": True,
         "retweets": False,
         "retries": 3,
+        "ratelimit": "abort",
     }
     if resolved_cookies is not None:
         twitter_opts["cookies"] = str(resolved_cookies)
@@ -586,6 +596,11 @@ def probe_account_incremental(
     emitted_tweet_ids: set[str] = set()
     total_skipped = 0
 
+    effective_timeout = max(
+        1,
+        int(timeout_sec if timeout_sec is not None else getattr(cfg, "probe_timeout_sec", 60) or 60),
+    )
+
     try:
         _write_secure_json(cfg_path, gdl_config)
         while pending_urls:
@@ -603,10 +618,24 @@ def probe_account_incremental(
             cmd.append(target_url)
 
             try:
-                returncode, stdout, stderr = _invoke_runner(runner, cmd, env)
+                returncode, stdout, stderr = _invoke_runner(
+                    runner, cmd, env, timeout_sec=effective_timeout
+                )
             except subprocess.TimeoutExpired as exc:
+                exc_stderr = _coerce_subprocess_text(getattr(exc, "stderr", None)).strip()
+                exc_stdout = _coerce_subprocess_text(getattr(exc, "stdout", None)).strip()
+                combined_out = " | ".join(p for p in (exc_stderr, exc_stdout) if p)
+                if combined_out:
+                    rl_type, rl_summary, rl_retry_after = classify_download_error(
+                        combined_out,
+                        used_proxy=bool(proxy_url),
+                    )
+                    if rl_type == ErrorType.RATE_LIMIT_429:
+                        raise DownloadError(
+                            rl_type, rl_summary, retry_after_sec=rl_retry_after
+                        ) from exc
                 err_type, summary, retry_after = classify_download_error(
-                    f"gallery-dl probe timed out: {exc}",
+                    f"gallery-dl probe timed out after {effective_timeout}s: {exc}",
                     used_proxy=bool(proxy_url),
                 )
                 raise DownloadError(err_type, summary, retry_after_sec=retry_after) from exc
@@ -640,6 +669,15 @@ def probe_account_incremental(
                     used_proxy=bool(proxy_url),
                 )
                 raise DownloadError(err_type, summary, retry_after_sec=retry_after)
+
+            stderr_text = stderr.strip()
+            if stderr_text:
+                rl_type, rl_summary, rl_retry_after = classify_download_error(
+                    stderr_text,
+                    used_proxy=bool(proxy_url),
+                )
+                if rl_type == ErrorType.RATE_LIMIT_429:
+                    raise DownloadError(rl_type, rl_summary, retry_after_sec=rl_retry_after)
 
             if not parsed.media_items and not parsed.queue_urls:
                 stderr_text = stderr.strip()

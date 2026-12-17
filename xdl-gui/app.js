@@ -2523,6 +2523,9 @@ function renderWorkerNodesUI() {
   if ($("node-flexus-hb")) {
     $("node-flexus-hb").textContent = `心跳 ${formatRelativeHeartbeat(flex.lastHeartbeatAt)}`;
   }
+  if ($("node-flexus-sync")) {
+    $("node-flexus-sync").classList.toggle("hidden", !Boolean(wn.syncInProgress));
+  }
   const flexCounts = flex.counts || {};
   if ($("node-flexus-pending")) $("node-flexus-pending").textContent = String(Number(flexCounts.pending || 0));
   if ($("node-flexus-running")) $("node-flexus-running").textContent = String(Number(flexCounts.running || 0));
@@ -2573,6 +2576,55 @@ function renderWorkerNodesUI() {
     pauseBtn.title = altEnabled
       ? (altPaused ? "恢复向 Altare 派发新任务（不影响运行中 batch）" : "暂停向 Altare 派发新任务（不影响运行中 batch）")
       : "Altare 节点未启用（不影响运行中 batch）";
+  }
+
+  const disabledStrip = $("disabled-accounts-strip");
+  if (disabledStrip) {
+    const disabledList = Array.isArray(wn.disabledAccounts) ? wn.disabledAccounts : [];
+    disabledStrip.textContent = "";
+    disabledStrip.classList.toggle("hidden", disabledList.length === 0);
+    if (disabledList.length > 0) {
+      const label = document.createElement("span");
+      label.className = "da-label";
+      label.textContent = `已自动停用 (${disabledList.length}):`;
+      disabledStrip.appendChild(label);
+
+      const listEl = document.createElement("div");
+      listEl.className = "da-list";
+      for (const acct of disabledList) {
+        const uname = String(acct.username || "").trim();
+        if (!uname) continue;
+        const pill = document.createElement("span");
+        pill.className = "da-pill";
+        const reason = String(acct.disabledReason || acct.lastProbeError || "").trim();
+        const failCount = Number(acct.consecutiveProbeFailures || 0);
+        pill.title = reason ? `${reason} (连续失败 ${failCount} 次)` : `连续失败 ${failCount} 次`;
+
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "mono";
+        nameSpan.textContent = `@${uname}`;
+        pill.appendChild(nameSpan);
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn ghost btn-sm da-enable-btn";
+        btn.textContent = "重新启用";
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            const res = await postState("/api/accounts/enable", { username: uname });
+            if (res && res.ok !== false) {
+              toast(`已重新启用 @${uname}`, "ok");
+            }
+          } finally {
+            btn.disabled = false;
+          }
+        });
+        pill.appendChild(btn);
+        listEl.appendChild(pill);
+      }
+      disabledStrip.appendChild(listEl);
+    }
   }
 }
 

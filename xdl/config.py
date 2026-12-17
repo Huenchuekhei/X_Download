@@ -249,6 +249,8 @@ class AppConfig:
     heavy_4k_min_height: int = 2160
     heavy_batch_max_wait_sec: int = 1800
     heavy_batch_short_wait_sec: int = 300
+    probe_timeout_sec: int = 60
+    account_disable_threshold: int = 3
 
     # 5. Retry & backoff
     max_retries: int = 5
@@ -368,6 +370,8 @@ class AppConfig:
         self.altare_light_overflow_threshold = max(1, int(self.altare_light_overflow_threshold))
         self.altare_batch_max_tasks = max(1, int(self.altare_batch_max_tasks))
         self.altare_batch_timeout_sec = max(60, int(self.altare_batch_timeout_sec))
+        self.probe_timeout_sec = max(1, int(self.probe_timeout_sec))
+        self.account_disable_threshold = max(0, int(self.account_disable_threshold))
 
 
 def _register_sensitive_config(cfg: AppConfig) -> None:
@@ -475,6 +479,8 @@ def load_config(
         heavy_4k_min_height=max(1, _parse_int(env.get("XDL_HEAVY_4K_MIN_HEIGHT"), 2160)),
         heavy_batch_max_wait_sec=max(1, _parse_int(env.get("XDL_HEAVY_BATCH_MAX_WAIT_SEC"), 1800)),
         heavy_batch_short_wait_sec=max(1, _parse_int(env.get("XDL_HEAVY_BATCH_SHORT_WAIT_SEC"), 300)),
+        probe_timeout_sec=max(1, _parse_int(env.get("XDL_PROBE_TIMEOUT_SEC"), 60)),
+        account_disable_threshold=max(0, _parse_int(env.get("XDL_ACCOUNT_DISABLE_THRESHOLD"), 3)),
         max_retries=max(0, _parse_int(env.get("XDL_MAX_RETRIES"), 5)),
         backoff_net_base_sec=max(1, _parse_int(env.get("XDL_BACKOFF_NET_BASE_SEC"), 30)),
         backoff_429_base_sec=max(1, _parse_int(env.get("XDL_BACKOFF_429_BASE_SEC"), 120)),

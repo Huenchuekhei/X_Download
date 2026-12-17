@@ -1732,6 +1732,9 @@ class AppState:
                 "ok": True,
                 "altareEnabled": False,
                 "altarePaused": False,
+                "syncInProgress": False,
+                "disabledAccounts": [],
+                "disabledAccountsCount": 0,
                 "nodes": {
                     "flexus": {
                         "name": "flexus",
@@ -1820,8 +1823,22 @@ class AppState:
             raw_alt_err = str(store.get_state("altare_last_error", "") or "")
             raw_alt_paused = str(store.get_state("altare_dispatch_paused", "false") or "false").strip().lower()
             raw_flex_hb = store.get_state("flexus_last_heartbeat_at", "") or ""
+            raw_sync_active = str(store.get_state("sync_in_progress", "false") or "false").strip().lower()
+            disabled_rows = store.list_disabled_accounts()
         finally:
             store.close()
+
+        sync_in_progress = raw_sync_active in {"1", "true", "yes", "on"}
+        disabled_accounts = [
+            {
+                "username": str(acct.get("username") or ""),
+                "consecutiveProbeFailures": int(acct.get("consecutive_probe_failures") or 0),
+                "disabledReason": str(acct.get("disabled_reason") or ""),
+                "disabledAt": str(acct.get("disabled_at") or ""),
+                "lastProbeError": str(acct.get("last_probe_error") or ""),
+            }
+            for acct in disabled_rows
+        ]
 
         paused_bool = raw_alt_paused in {"1", "true", "yes", "on"}
         flex_hb = self._format_node_timestamp(raw_flex_hb)
@@ -1851,6 +1868,9 @@ class AppState:
             "ok": True,
             "altareEnabled": bool(cfg.altare_enabled),
             "altarePaused": paused_bool,
+            "syncInProgress": sync_in_progress,
+            "disabledAccounts": disabled_accounts,
+            "disabledAccountsCount": len(disabled_accounts),
             "nodes": {
                 "flexus": {
                     "name": "flexus",
@@ -1906,6 +1926,32 @@ class AppState:
         else:
             self.add_log("ok", "已恢复 Altare 任务派单")
         return self.get_worker_nodes_status(live_ping=False)
+
+    def reenable_central_account(self, username: str) -> dict:
+        from xdl.config import load_config  # type: ignore
+        from xdl.db import QueueStore  # type: ignore
+
+        clean_user = str(username or "").strip().lstrip("@").lower()
+        if not clean_user:
+            return {"ok": False, "error": "请提供有效的用户名"}
+        cfg = load_config()
+        if not cfg.queue_db_path.is_file():
+            return {"ok": False, "error": f"中央队列库不存在: {cfg.queue_db_path}"}
+        store = QueueStore(cfg.queue_db_path)
+        try:
+            acct = store.set_account_enabled(clean_user, True)
+        finally:
+            store.close()
+        if acct is None:
+            return {"ok": False, "error": f"未找到监控账号 @{clean_user}"}
+        with self._worker_nodes_lock:
+            self._worker_nodes_cache = (0.0, ("", False), {})
+        self.add_log("ok", f"已手动重新启用监控账号 @{clean_user}", user=clean_user)
+        return {
+            "ok": True,
+            "account": acct,
+            "workerNodes": self.get_worker_nodes_status(live_ping=False),
+        }
 
     @staticmethod
     def _existing_probe_path(path: Path) -> Path:
@@ -8988,6 +9034,14 @@ class Handler(SimpleHTTPRequestHandler):
                 paused = bool(payload.get("paused"))
                 result = self.app.set_altare_dispatch_paused(paused)
                 self._json({**result, "state": self.app.snapshot()})
+            elif route == "/api/accounts/enable":
+                raw_user = str(payload.get("username") or "").strip().lstrip("@")
+                if not raw_user:
+                    self._json({"ok": False, "error": "username 不能为空"}, status=400)
+                    return
+                result = self.app.reenable_central_account(raw_user)
+                status = 200 if result.get("ok") else 404
+                self._json({**result, "state": self.app.snapshot()}, status=status)
             elif route == "/api/command":
                 result = self.app.execute_command(payload.get("command") or "")
                 status = 200 if result.get("ok") else 400
