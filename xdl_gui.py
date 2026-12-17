@@ -1578,7 +1578,117 @@ class AppState:
                 "env": self.env_snapshot(),
             }
         snap["workerNodes"] = self.get_worker_nodes_status(live_ping=False)
+        central_single = self._load_central_single_queue_items()
+        snap["singleTasks"] = central_single
+        snap["queue"].extend(central_single)
         return snap
+
+    @staticmethod
+    def _parse_single_max_duration(payload: dict) -> int:
+        """Parse max_duration / maxDuration or Shortcut durationChoice into seconds."""
+        raw_max_dur = payload.get("max_duration")
+        if raw_max_dur is None or raw_max_dur == "":
+            raw_max_dur = payload.get("maxDuration")
+        if raw_max_dur is not None and raw_max_dur != "":
+            if isinstance(raw_max_dur, bool):
+                return 0
+            if isinstance(raw_max_dur, (int, float)):
+                return max(0, int(raw_max_dur))
+            txt = str(raw_max_dur).strip()
+            if txt.isdigit():
+                return max(0, int(txt))
+            dur_enabled, dur_sec = _parse_shortcut_duration(txt)
+            return int(dur_sec) if dur_enabled else 0
+        if payload.get("durationChoice") or payload.get("customDuration"):
+            dur_enabled, dur_sec = _parse_shortcut_duration(
+                payload.get("durationChoice"),
+                payload.get("customDuration"),
+            )
+            return int(dur_sec) if dur_enabled else 0
+        return 0
+
+    def _load_central_single_queue_items(self, *, limit: int = 100) -> list[dict]:
+        """Load central SQLite single-tweet tasks as negative-ID UI queue projections."""
+        try:
+            from xdl.config import load_config  # type: ignore
+            from xdl.db import QueueStore  # type: ignore
+            from xdl.single_tweet import map_task_status_to_ui  # type: ignore
+
+            cfg = load_config()
+            if not cfg.queue_db_path.is_file():
+                return []
+            store = QueueStore(cfg.queue_db_path)
+            try:
+                rows = store.list_single_tweet_tasks(limit=limit)
+            finally:
+                store.close()
+        except Exception:
+            return []
+
+        items: list[dict] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                task_id = int(row["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            queue_status = str(row.get("status") or "")
+            ui_status, progress_pct = map_task_status_to_ui(queue_status)
+            username = str(row.get("username") or "").strip()
+            tweet_id = str(row.get("tweet_id") or "").strip()
+            target_url = str(row.get("tweet_url") or "").strip() or (
+                f"https://x.com/{username}/status/{tweet_id}" if (username and tweet_id) else ""
+            )
+            file_count = int(row.get("completed_file_count") or 0)
+            completed_files = list(row.get("completed_files") or [])
+            drive_url = str(row.get("drive_primary_url") or "").strip()
+            err_type = str(row.get("last_error_type") or "").strip()
+            err_msg = str(row.get("last_error") or "").strip()
+            error_text: str | None = None
+            if ui_status == "failed" or queue_status == "FAILED_RETRYABLE":
+                if err_msg:
+                    raw_err = f"[{err_type}] {err_msg}" if err_type else err_msg
+                    error_text = _redact_log_text(raw_err)
+                else:
+                    error_text = err_type or None
+            items.append({
+                "id": -task_id,
+                "queueTaskId": task_id,
+                "centralQueue": True,
+                "taskKind": "tweet",
+                "taskScope": "single",
+                "monitored": False,
+                "user": username,
+                "tweetId": tweet_id,
+                "targetUrl": target_url,
+                "status": ui_status,
+                "queueStatus": queue_status,
+                "assignedNode": str(row.get("assigned_node") or ""),
+                "progress": int(progress_pct),
+                "files": file_count,
+                "downloadedTotal": file_count,
+                "newFiles": file_count if ui_status == "done" else 0,
+                "skippedFiles": 0,
+                "driveUrl": drive_url,
+                "completedFiles": completed_files,
+                "errorType": err_type,
+                "error": error_text,
+                "retryCount": int(row.get("retry_count") or 0),
+                "maxRetries": int(row.get("max_retries") or 0),
+                "displayNote": "单条推文",
+                "filterSummary": "",
+                "lastRunAt": (
+                    row.get("stored_at")
+                    or row.get("completed_at")
+                    or row.get("updated_at")
+                    or row.get("created_at")
+                    or ""
+                ),
+                "createdAt": row.get("created_at") or "",
+                "recentMedia": [],
+            })
+        return items
 
     @staticmethod
     def _parse_node_timestamp(raw: object) -> float | None:
@@ -4319,6 +4429,97 @@ class AppState:
             "state": self.snapshot(),
         }
 
+    def submit_single_tweet_shortcut(self, payload: dict) -> tuple[int, dict]:
+        """Enqueue a single tweet into central SQLite queue without adding to monitored accounts."""
+        from xdl.config import load_config  # type: ignore
+        from xdl.db import QueueStore  # type: ignore
+        from xdl.single_tweet import submit_single_tweet  # type: ignore
+
+        body = payload if isinstance(payload, dict) else {}
+        raw_url = body.get("url")
+        if raw_url in (None, ""):
+            raw_url = body.get("tweet_url") or ""
+        media_type = xdl.normalize_media_type(body.get("media_type") or body.get("mediaType") or "all")
+        max_duration = self._parse_single_max_duration(body)
+
+        cfg = load_config()
+        store = QueueStore(cfg.queue_db_path)
+        try:
+            status_code, result = submit_single_tweet(
+                store,
+                raw_url,
+                cfg=cfg,
+                media_type=media_type,
+                max_duration=max_duration,
+            )
+        finally:
+            store.close()
+
+        username = str(result.get("username") or "").strip()
+        tweet_id = str(result.get("tweet_id") or "").strip()
+        res_status = str(result.get("status") or "").strip()
+        if res_status == "stored":
+            log_msg = f"[单条推文] @{username} ({tweet_id}) 已在云端归档，直接返回 Drive 链接"
+        elif result.get("already_exists"):
+            log_msg = f"[单条推文] @{username} ({tweet_id}) 已在中央队列中 (task #{result.get('task_id')})"
+        else:
+            log_msg = f"[单条推文] 已异步入队 @{username} ({tweet_id}) (task #{result.get('task_id')})"
+        self.add_log("info", log_msg, user=username or None)
+
+        with self._worker_nodes_lock:
+            self._worker_nodes_cache = (0.0, ("", False), {})
+        return status_code, result
+
+    def get_single_tweet_shortcut_status(
+        self,
+        *,
+        tweet_id: str | None = None,
+        raw_url: str | None = None,
+    ) -> dict:
+        """Query single-tweet download status and Google Drive URL from central SQLite store."""
+        from xdl.config import load_config  # type: ignore
+        from xdl.db import QueueStore  # type: ignore
+        from xdl.single_tweet import get_single_tweet_status, parse_single_tweet_url  # type: ignore
+
+        cfg = load_config()
+        if not cfg.queue_db_path.is_file():
+            tid_str = str(tweet_id or "").strip()
+            url_str = str(raw_url or "").strip()
+            resolved_tid = ""
+            resolved_user = ""
+            if url_str:
+                parsed = parse_single_tweet_url(url_str)
+                resolved_tid = str(getattr(parsed, "tweet_id", "") or "")
+                resolved_user = str(getattr(parsed, "username", "") or "")
+            if tid_str:
+                if not re.fullmatch(r"\d{5,25}", tid_str):
+                    raise ValueError("推文 ID 格式无效，请提供 5-25 位数字 ID")
+                if resolved_tid and resolved_tid != tid_str:
+                    raise ValueError("tweet_id 与 url 中的推文 ID 不一致")
+                resolved_tid = tid_str
+            if not resolved_tid:
+                raise ValueError("请提供推文链接 url 或推文 ID tweet_id")
+            return {
+                "ok": True,
+                "found": False,
+                "tweet_id": resolved_tid,
+                "username": resolved_user or None,
+                "status": "not_found",
+                "drive_url": None,
+                "monitored": False,
+                "source": "single",
+            }
+
+        store = QueueStore(cfg.queue_db_path)
+        try:
+            return get_single_tweet_status(
+                store,
+                tweet_id=tweet_id,
+                raw_url=raw_url,
+            )
+        finally:
+            store.close()
+
     # ---------- failures / rounds ----------
 
     def _find_item(self, item_id: int) -> dict | None:
@@ -4376,8 +4577,36 @@ class AppState:
         self.failures.append(record)
         return record
 
+    def _retry_central_single_tasks(self, task_ids: list[int]) -> int:
+        """Reset failed/dead-letter tasks in central SQLite queue so they are rescheduled."""
+        clean_ids = [int(tid) for tid in task_ids if int(tid) > 0]
+        if not clean_ids:
+            return 0
+        from xdl.config import load_config  # type: ignore
+        from xdl.db import QueueStore  # type: ignore
+
+        cfg = load_config()
+        if not cfg.queue_db_path.is_file():
+            return 0
+        store = QueueStore(cfg.queue_db_path)
+        try:
+            count = int(store.reset_failed_tasks_for_retry(task_ids=clean_ids, include_dead_letter=True))
+        finally:
+            store.close()
+        if count > 0:
+            with self._worker_nodes_lock:
+                self._worker_nodes_cache = (0.0, ("", False), {})
+            self.add_log("info", f"[单条推文] 已重置 {count} 个失败任务等待重新调度")
+        return count
+
     def retry_failures(self, ids: list[int]) -> dict:
-        wanted = {int(value) for value in ids}
+        raw_ids = {int(value) for value in ids}
+        central_ids = sorted(-value for value in raw_ids if value < 0)
+        wanted = {value for value in raw_ids if value > 0}
+        central_queued = self._retry_central_single_tasks(central_ids) if central_ids else 0
+        if not wanted:
+            return {"queued": central_queued, "retriedCentral": central_queued, "diskFull": False}
+
         queued = 0
         blocked_disk_full = False
         info = self._get_disk_usage_info()
@@ -4429,7 +4658,8 @@ class AppState:
                     trigger_sync=True,
                 )
                 return {
-                    "queued": 0,
+                    "queued": central_queued,
+                    "retriedCentral": central_queued,
                     "diskFull": True,
                     "error": "磁盘剩余空间不足，已暂停并触发云盘同步，空间恢复后可重试",
                 }
@@ -4440,9 +4670,16 @@ class AppState:
                     self.started_at = time.time()
             self._sync_round_summary_locked()
             self.mark_dirty()
-            return {"queued": queued, "diskFull": blocked_disk_full}
+            total_queued = queued + central_queued
+            result = {"queued": total_queued, "diskFull": blocked_disk_full}
+            if central_ids:
+                result["retriedCentral"] = central_queued
+            return result
 
     def retry_account(self, user: str, item_id: int | None = None) -> dict:
+        if item_id is not None and int(item_id) < 0:
+            count = self._retry_central_single_tasks([-int(item_id)])
+            return {"ok": True, "queued": count, "retriedCentral": count}
         info = self._get_disk_usage_info()
         with self.lock:
             item = self._find_item(int(item_id)) if item_id is not None else None
@@ -8323,6 +8560,32 @@ class Handler(SimpleHTTPRequestHandler):
             })
             return
 
+        if route == "/api/shortcut/single":
+            if self._require_shortcut_auth({"token": (query.get("token") or [""])[0]}) is None:
+                return
+            self.app.touch_activity()
+            tweet_id_param = (query.get("tweet_id") or query.get("tweetId") or [""])[0].strip() or None
+            url_param = (query.get("url") or query.get("tweet_url") or [""])[0].strip() or None
+            try:
+                result = self.app.get_single_tweet_shortcut_status(
+                    tweet_id=tweet_id_param,
+                    raw_url=url_param,
+                )
+                self._json(result)
+            except ValueError as exc:
+                msg = str(exc)
+                self._json(
+                    {
+                        "ok": False,
+                        "status": "error",
+                        "title": "单条推文查询失败",
+                        "message": msg,
+                        "error": msg,
+                    },
+                    400,
+                )
+            return
+
         if route.startswith("/api/"):
             if self._require_auth_json() is None:
                 return
@@ -8361,6 +8624,7 @@ class Handler(SimpleHTTPRequestHandler):
                 "token": token or "",
                 "inspectPath": "/api/shortcut/inspect",
                 "submitPath": "/api/shortcut/submit",
+                "singlePath": "/api/shortcut/single",
                 "installPath": "/shortcut",
                 "downloadPath": "/shortcut/XDL.shortcut",
                 "shortcutFileReady": (APP_DIR / "xdl-download.shortcut").is_file(),
@@ -8634,23 +8898,28 @@ class Handler(SimpleHTTPRequestHandler):
                 )
                 return
 
-            if route in {"/api/shortcut/inspect", "/api/shortcut/submit"}:
+            if route in {"/api/shortcut/inspect", "/api/shortcut/submit", "/api/shortcut/single"}:
                 if self._require_shortcut_auth(payload) is None:
                     return
                 self.app.touch_activity()
                 try:
                     if route == "/api/shortcut/inspect":
                         result = self.app.inspect_shortcut_url(payload.get("url") or "")
+                        self._json(result)
+                    elif route == "/api/shortcut/single":
+                        status_code, result = self.app.submit_single_tweet_shortcut(payload)
+                        self._json(result, status_code)
                     else:
                         result = self.app.submit_shortcut_task(payload)
-                    self._json(result)
+                        self._json(result)
                 except ValueError as exc:
                     msg = str(exc)
+                    title = "单条推文链接无效" if route == "/api/shortcut/single" else "XDL 快捷指令处理失败"
                     self._json(
                         {
                             "ok": False,
                             "status": "error",
-                            "title": "XDL 快捷指令处理失败",
+                            "title": title,
                             "message": msg,
                             "error": msg,
                         },

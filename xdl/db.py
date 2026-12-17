@@ -55,6 +55,15 @@ def _norm_username(username: str) -> str:
     return str(username or "").strip().lstrip("@").lower()
 
 
+def _normalize_task_source(source: str | None) -> str:
+    norm = str(source or "monitor").strip().lower()
+    return "single" if norm == "single" else "monitor"
+
+
+def _is_single_source(row: sqlite3.Row | dict[str, Any]) -> bool:
+    return str(row["source"] or "monitor").strip().lower() == "single"
+
+
 def compute_sticky_node(
     username: str,
     *,
@@ -159,6 +168,7 @@ class QueueStore:
                     CREATE TABLE IF NOT EXISTS tasks (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         task_kind TEXT NOT NULL DEFAULT 'tweet',
+                        source TEXT NOT NULL DEFAULT 'monitor',
                         dedupe_key TEXT NOT NULL UNIQUE,
                         username TEXT NOT NULL,
                         tweet_id TEXT NOT NULL DEFAULT '',
@@ -220,12 +230,16 @@ class QueueStore:
                 )
                 self._ensure_column("tasks", "lease_until", "REAL")
                 self._ensure_column("tasks", "heartbeat_at", "REAL")
+                self._ensure_column("tasks", "source", "TEXT NOT NULL DEFAULT 'monitor'")
                 self._ensure_column("accounts", "pinned_node", "TEXT NOT NULL DEFAULT ''")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_tasks_lease_until ON tasks(status, lease_until)"
                 )
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_tasks_assigned_node_status ON tasks(assigned_node, status)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_tasks_source_id ON tasks(source, id DESC)"
                 )
 
     def close(self) -> None:
@@ -450,6 +464,27 @@ class QueueStore:
             ).fetchone()
             return row is not None
 
+    def get_completed_tweet(self, tweet_id: str) -> dict[str, Any] | None:
+        tid = str(tweet_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM completed_tweets WHERE tweet_id = ?", (tid,)
+            ).fetchone()
+            return _row_to_dict(row)
+
+    def get_tweet_task_by_tweet_id(self, tweet_id: str) -> dict[str, Any] | None:
+        tid = str(tweet_id or "").strip()
+        if not tid:
+            return None
+        dedupe_key = f"tweet:{tid}"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM tasks WHERE dedupe_key = ?", (dedupe_key,)
+            ).fetchone()
+            return _row_to_dict(row)
+
     def get_completed_tweet_ids(self, username: str | None = None) -> set[str]:
         with self._lock:
             if username:
@@ -501,6 +536,61 @@ class QueueStore:
                     )
         return bid
 
+    def _insert_tweet_task(
+        self,
+        *,
+        norm_username: str,
+        tweet_id: str,
+        dedupe_key: str,
+        source: str,
+        tweet_url: str,
+        tweet_created_at: str,
+        is_heavy: bool,
+        heavy_reason: str,
+        estimated_bytes: int,
+        media_count: int,
+        max_width: int,
+        max_height: int,
+        priority: int,
+        max_retries: int,
+        payload: dict[str, Any] | None,
+    ) -> int:
+        status = TaskStatus.PENDING_HEAVY.value if is_heavy else TaskStatus.PENDING_LIGHT.value
+        now = _utc_now_iso()
+        payload_str = json.dumps(payload or {}, ensure_ascii=False)
+        cur = self._conn.execute(
+            """
+            INSERT INTO tasks (
+                task_kind, source, dedupe_key, username, tweet_id, tweet_url, tweet_created_at,
+                status, priority, is_heavy, heavy_reason, estimated_bytes,
+                media_count, max_width, max_height, max_retries, payload_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "tweet",
+                _normalize_task_source(source),
+                dedupe_key,
+                norm_username,
+                tweet_id,
+                tweet_url.strip(),
+                tweet_created_at.strip(),
+                status,
+                int(priority),
+                1 if is_heavy else 0,
+                heavy_reason.strip(),
+                int(estimated_bytes or 0),
+                int(media_count or 0),
+                int(max_width or 0),
+                int(max_height or 0),
+                max(0, int(max_retries)),
+                payload_str,
+                now,
+                now,
+            ),
+        )
+        return int(cur.lastrowid)
+
     def enqueue_tweet_task(
         self,
         username: str,
@@ -517,6 +607,7 @@ class QueueStore:
         priority: int = 100,
         max_retries: int = 5,
         payload: dict[str, Any] | None = None,
+        source: str = "monitor",
     ) -> int | None:
         norm = _norm_username(username)
         tid = str(tweet_id or "").strip()
@@ -526,9 +617,7 @@ class QueueStore:
             raise ValueError("tweet_id must not be empty")
 
         dedupe_key = f"tweet:{tid}"
-        status = TaskStatus.PENDING_HEAVY.value if is_heavy else TaskStatus.PENDING_LIGHT.value
-        now = _utc_now_iso()
-        payload_str = json.dumps(payload or {}, ensure_ascii=False)
+        norm_source = _normalize_task_source(source)
 
         with self._lock:
             with self._conn:
@@ -540,37 +629,136 @@ class QueueStore:
                 if existing is not None:
                     return int(existing["id"])
 
-                cur = self._conn.execute(
-                    """
-                    INSERT INTO tasks (
-                        task_kind, dedupe_key, username, tweet_id, tweet_url, tweet_created_at,
-                        status, priority, is_heavy, heavy_reason, estimated_bytes,
-                        media_count, max_width, max_height, max_retries, payload_json,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        "tweet",
-                        dedupe_key,
-                        norm,
-                        tid,
-                        tweet_url.strip(),
-                        tweet_created_at.strip(),
-                        status,
-                        int(priority),
-                        1 if is_heavy else 0,
-                        heavy_reason.strip(),
-                        int(estimated_bytes or 0),
-                        int(media_count or 0),
-                        int(max_width or 0),
-                        int(max_height or 0),
-                        max(0, int(max_retries)),
-                        payload_str,
-                        now,
-                        now,
-                    ),
+                return self._insert_tweet_task(
+                    norm_username=norm,
+                    tweet_id=tid,
+                    dedupe_key=dedupe_key,
+                    source=norm_source,
+                    tweet_url=tweet_url,
+                    tweet_created_at=tweet_created_at,
+                    is_heavy=is_heavy,
+                    heavy_reason=heavy_reason,
+                    estimated_bytes=estimated_bytes,
+                    media_count=media_count,
+                    max_width=max_width,
+                    max_height=max_height,
+                    priority=priority,
+                    max_retries=max_retries,
+                    payload=payload,
                 )
-                return int(cur.lastrowid)
+
+    def enqueue_single_tweet_task(
+        self,
+        username: str,
+        tweet_id: str,
+        *,
+        tweet_url: str = "",
+        tweet_created_at: str = "",
+        is_heavy: bool = False,
+        heavy_reason: str = "",
+        estimated_bytes: int = 0,
+        media_count: int = 0,
+        max_width: int = 0,
+        max_height: int = 0,
+        priority: int = 10,
+        max_retries: int = 5,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically check completed/queued status and enqueue a single non-monitored tweet task."""
+        norm = _norm_username(username)
+        tid = str(tweet_id or "").strip()
+        if not norm:
+            raise ValueError("username must not be empty")
+        if not tid:
+            raise ValueError("tweet_id must not be empty")
+
+        dedupe_key = f"tweet:{tid}"
+        with self._lock:
+            with self._conn:
+                comp_row = self._conn.execute(
+                    "SELECT * FROM completed_tweets WHERE tweet_id = ?", (tid,)
+                ).fetchone()
+                comp_dict = _row_to_dict(comp_row)
+                if comp_dict is not None and str(comp_dict.get("drive_primary_url") or "").strip():
+                    existing_task = self._conn.execute(
+                        "SELECT * FROM tasks WHERE dedupe_key = ?", (dedupe_key,)
+                    ).fetchone()
+                    return {
+                        "action": "stored",
+                        "completed": comp_dict,
+                        "task": _row_to_dict(existing_task),
+                    }
+
+                existing_row = self._conn.execute(
+                    "SELECT * FROM tasks WHERE dedupe_key = ?", (dedupe_key,)
+                ).fetchone()
+                if existing_row is not None:
+                    return {
+                        "action": "existing",
+                        "task": _row_to_dict(existing_row),
+                        "completed": None,
+                    }
+
+                new_id = self._insert_tweet_task(
+                    norm_username=norm,
+                    tweet_id=tid,
+                    dedupe_key=dedupe_key,
+                    source="single",
+                    tweet_url=tweet_url,
+                    tweet_created_at=tweet_created_at,
+                    is_heavy=is_heavy,
+                    heavy_reason=heavy_reason,
+                    estimated_bytes=estimated_bytes,
+                    media_count=media_count,
+                    max_width=max_width,
+                    max_height=max_height,
+                    priority=priority,
+                    max_retries=max_retries,
+                    payload=payload,
+                )
+                inserted_row = self._conn.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (new_id,)
+                ).fetchone()
+                return {
+                    "action": "enqueued",
+                    "task": _row_to_dict(inserted_row),
+                    "completed": None,
+                }
+
+    def list_single_tweet_tasks(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Return single-tweet tasks joined with any verified completed Drive metadata."""
+        max_rows = max(1, int(limit))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT t.*,
+                       COALESCE(c.drive_primary_url, '') AS drive_primary_url,
+                       COALESCE(c.files_json, '[]') AS completed_files_json,
+                       COALESCE(c.file_count, 0) AS completed_file_count,
+                       COALESCE(c.total_bytes, 0) AS completed_total_bytes,
+                       COALESCE(c.completed_by, '') AS completed_by,
+                       c.completed_at AS stored_at
+                  FROM tasks t
+                  LEFT JOIN completed_tweets c ON c.tweet_id = t.tweet_id
+                 WHERE t.source = 'single'
+                 ORDER BY t.id DESC
+                 LIMIT ?
+                """,
+                (max_rows,),
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            d = _row_to_dict(row)
+            if d is None:
+                continue
+            raw_cf = d.get("completed_files_json")
+            try:
+                parsed_cf = json.loads(raw_cf or "[]")
+                d["completed_files"] = parsed_cf if isinstance(parsed_cf, list) else []
+            except json.JSONDecodeError:
+                d["completed_files"] = []
+            items.append(d)
+        return items
 
     def enqueue_backfill_task(
         self,
@@ -671,6 +859,7 @@ class QueueStore:
                 for row in rows:
                     uname = _norm_username(row["username"])
                     is_prot = bool(row["acct_protected"]) or (uname in prot_set)
+                    is_single = _is_single_source(row)
                     db_pin = str(row["acct_pinned_node"] or "").strip().lower()
                     map_pin = node_map.get(uname, "")
 
@@ -706,7 +895,7 @@ class QueueStore:
                     if cur.rowcount != 1:
                         continue
 
-                    if exclude_altare_pinned and not db_pin:
+                    if not is_single and exclude_altare_pinned and not db_pin:
                         has_altare_heavy = False
                         if not is_prot and map_pin != "flexus":
                             if altare_batch_max_bytes is not None:
@@ -760,6 +949,7 @@ class QueueStore:
                 for row in heavy_rows:
                     uname = _norm_username(row["username"])
                     is_prot = bool(row["acct_protected"]) or (uname in prot_set)
+                    is_single = _is_single_source(row)
                     db_pin = str(row["acct_pinned_node"] or "").strip().lower()
                     map_pin = node_map.get(uname, "")
                     est_bytes = int(row["estimated_bytes"] or 0)
@@ -797,7 +987,7 @@ class QueueStore:
                     if cur.rowcount != 1:
                         continue
 
-                    if exclude_altare_pinned and not db_pin and (is_prot or map_pin == "flexus"):
+                    if not is_single and exclude_altare_pinned and not db_pin and (is_prot or map_pin == "flexus"):
                         self.pin_account_node(uname, "flexus", only_if_unpinned=True)
 
                     updated = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
@@ -1266,12 +1456,14 @@ class QueueStore:
                             break
                         uname = _norm_username(row["username"])
                         is_prot = bool(row["acct_protected"]) or (uname in prot_set)
+                        is_single = _is_single_source(row)
                         db_pin = session_pins.get(uname) or str(row["acct_pinned_node"] or "").strip().lower()
                         map_pin = node_map.get(uname, "")
 
                         if is_prot:
                             if db_pin != "flexus":
-                                self.pin_account_node(uname, "flexus", only_if_unpinned=False)
+                                if not is_single:
+                                    self.pin_account_node(uname, "flexus", only_if_unpinned=False)
                                 session_pins[uname] = "flexus"
                             continue
 
@@ -1295,7 +1487,7 @@ class QueueStore:
 
                         selected.append(row)
                         total_bytes += task_bytes
-                        if not db_pin:
+                        if not db_pin and not is_single:
                             session_pins[uname] = "altare"
 
                 if not selected:
@@ -1345,7 +1537,8 @@ class QueueStore:
                     if cur.rowcount == 1:
                         claimed_ids.append(int(row["id"]))
                         claimed_bytes += max(0, int(row["estimated_bytes"] or 0))
-                        self.pin_account_node(row["username"], "altare", only_if_unpinned=False)
+                        if not _is_single_source(row):
+                            self.pin_account_node(row["username"], "altare", only_if_unpinned=False)
 
                 if not claimed_ids:
                     self._conn.execute("DELETE FROM batches WHERE batch_id = ?", (bid,))
