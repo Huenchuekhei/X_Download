@@ -473,6 +473,7 @@
                 <span class="dot dot-ok" id="node-flexus-dot" aria-hidden="true"></span>
                 <span class="wn-name">Flexus 主控</span>
                 <span class="tag tag-ok wn-badge" id="node-flexus-status">在线</span>
+                <span class="tag tag-warn wn-badge hidden" id="node-flexus-sync">同步中</span>
                 <span class="wn-hb mono" id="node-flexus-hb">心跳 —</span>
                 <span class="wn-counts mono" aria-label="Flexus 任务统计">
                   待 <strong id="node-flexus-pending">0</strong>
@@ -504,6 +505,9 @@
               <button class="btn ghost btn-sm" id="btn-nodes-ping" type="button" title="实时检测 Altare 节点连通性">刷新节点</button>
             </div>
           </div>
+
+          <!-- Auto-Disabled Accounts Strip -->
+          <div class="disabled-accounts-strip hidden" id="disabled-accounts-strip" aria-label="已自动停用账号"></div>
 
           <!-- Disk Pause Banner -->
           <div class="disk-pause-banner hidden" id="disk-pause-banner" role="alert" aria-live="assertive">

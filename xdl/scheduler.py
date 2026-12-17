@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import shutil
 import signal
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -24,6 +25,7 @@ from xdl.errors import (
     classify_download_error,
     classify_drive_error,
     compute_backoff_seconds,
+    is_account_unavailable_error,
 )
 from xdl.logging_setup import setup_logging
 from xdl.proxy_router import ProxyRouter
@@ -165,12 +167,75 @@ class Scheduler:
         self._classify_fn = classify_fn
         self.time_fn = time_fn
         self.sleep_fn = sleep_fn
+        self._sync_state_lock = threading.Lock()
+        self._sync_exec_lock = threading.Lock()
+        self._cookies_lock = threading.Lock()
+        self._sync_thread: threading.Thread | None = None
+        self._sync_running: bool = False
+        self._sync_stop_event = threading.Event()
+        self._pending_sync_result: dict[str, Any] | None = None
         self.box_controller = box_controller or BoxController(
             cfg,
             self.store,
             sleep_fn=sleep_fn,
             time_fn=time_fn,
         )
+
+    def _materialize_cookies_safe(self) -> Path | None:
+        with self._cookies_lock:
+            return materialize_cookies_file(self.cfg)
+
+    def is_sync_running(self) -> bool:
+        """Return True while a decoupled background incremental sync round is active."""
+        with self._sync_state_lock:
+            return bool(self._sync_running or (self._sync_thread is not None and self._sync_thread.is_alive()))
+
+    def wait_for_sync(self, timeout: float | None = None) -> bool:
+        """Wait for any active background incremental sync thread to finish."""
+        with self._sync_state_lock:
+            thread = self._sync_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        return not self.is_sync_running()
+
+    def _background_sync_runner(self, now_ts: float) -> None:
+        try:
+            result = self.run_incremental_sync(now=now_ts)
+            with self._sync_state_lock:
+                self._pending_sync_result = result
+        except Exception as exc:
+            redacted = redact_text(str(exc))
+            logger.error("Background incremental sync failed: %s", redacted, exc_info=True)
+            try:
+                self.store.set_state("sync_last_error", redacted)
+            except sqlite3.ProgrammingError:
+                pass
+        finally:
+            with self._sync_state_lock:
+                self._sync_running = False
+                self._sync_thread = None
+
+    def _start_incremental_sync_async(self, *, now: float) -> bool:
+        """Start incremental sync in a single background daemon thread if not already running."""
+        with self._sync_state_lock:
+            if self._sync_running or (self._sync_thread is not None and self._sync_thread.is_alive()):
+                return False
+            self._sync_running = True
+            thread = threading.Thread(
+                target=self._background_sync_runner,
+                args=(float(now),),
+                name="xdl-incremental-sync",
+                daemon=True,
+            )
+            self._sync_thread = thread
+        try:
+            thread.start()
+        except Exception:
+            with self._sync_state_lock:
+                self._sync_running = False
+                self._sync_thread = None
+            raise
+        return True
 
     def _get_altare_driver(self) -> RemoteWorkerDriver:
         if self._altare_driver is None:
@@ -267,7 +332,7 @@ class Scheduler:
             self.store.upsert_account(
                 norm,
                 protected=is_prot,
-                enabled=True,
+                enabled=None,
                 media_type=self.cfg.default_media_type,
                 max_duration=self.cfg.default_max_duration,
             )
@@ -279,6 +344,7 @@ class Scheduler:
                 self.store.upsert_account(prot_user, protected=True)
 
         now_ts = float(self.time_fn())
+        self.store.set_state("sync_in_progress", "false")
         expired_reclaimed = self.store.reclaim_expired_leases(now=now_ts, cfg=self.cfg)
         recovered = self.store.recover_interrupted_state(now=now_ts)
         self._sweep_temp_dir()
@@ -342,164 +408,269 @@ class Scheduler:
         only_user: str | None = None,
     ) -> dict[str, Any]:
         """Probe enabled accounts incrementally (or enqueue backfill for new ones) and classify tasks."""
+        if not self._sync_exec_lock.acquire(blocking=False):
+            logger.info("Incremental sync already running; skipping duplicate invocation.")
+            return {
+                "skipped": True,
+                "reason": "already_running",
+            }
+
         now_ts = float(self.time_fn()) if now is None else float(now)
+        marked_in_progress = False
+        try:
+            cooldown_raw = self.store.get_state("x_cooldown_until")
+            if cooldown_raw and only_user is None:
+                try:
+                    if float(cooldown_raw) > now_ts:
+                        return {
+                            "skipped": True,
+                            "reason": "x_cooldown",
+                            "cooldown_until": float(cooldown_raw),
+                        }
+                except ValueError:
+                    pass
 
-        cooldown_raw = self.store.get_state("x_cooldown_until")
-        if cooldown_raw and only_user is None:
-            try:
-                if float(cooldown_raw) > now_ts:
-                    return {
-                        "skipped": True,
-                        "reason": "x_cooldown",
-                        "cooldown_until": float(cooldown_raw),
-                    }
-            except ValueError:
-                pass
+            if only_user is None:
+                self.store.set_state("sync_in_progress", "true")
+                self.store.set_state("sync_started_at", str(now_ts))
+                marked_in_progress = True
 
-        if only_user:
-            norm = only_user.strip().lstrip("@").lower()
-            acct = self.store.get_account(norm)
-            if acct is None:
-                acct = self.store.upsert_account(
-                    norm,
-                    protected=norm in self.cfg.protected_accounts,
-                    enabled=True,
-                    media_type=self.cfg.default_media_type,
-                    max_duration=self.cfg.default_max_duration,
-                )
-            accounts = [acct]
-        else:
-            accounts = self.store.list_accounts(enabled_only=True)
-
-        backfills_enqueued = 0
-        light_enqueued = 0
-        heavy_enqueued = 0
-        accounts_synced = 0
-        errors: list[str] = []
-
-        probe_fn = None
-        classify_fn = None
-        cookies_file = materialize_cookies_file(self.cfg)
-
-        for acct in accounts:
-            username = str(acct["username"]).strip().lstrip("@").lower()
-            if not bool(acct.get("backfill_completed", 0)):
-                tid = self.store.enqueue_backfill_task(
-                    username,
-                    payload={
-                        "media_type": acct.get("media_type") or self.cfg.default_media_type,
-                        "max_duration": int(acct.get("max_duration") or self.cfg.default_max_duration or 0),
-                    },
-                )
-                self._ensure_backfill_heavy(tid)
-                backfills_enqueued += 1
-                accounts_synced += 1
-                continue
-
-            if probe_fn is None:
-                probe_fn = self._get_probe_fn()
-            if classify_fn is None:
-                classify_fn = self._get_classify_fn()
-
-            try:
-                proxy_url = self.proxy_router.resolve_proxy(username)
-                completed_ids = self.store.get_completed_tweet_ids(username)
-                probed = probe_fn(
-                    username,
-                    self.cfg,
-                    completed_tweet_ids=completed_ids,
-                    proxy_url=proxy_url,
-                    cookies_file=cookies_file,
-                )
-            except Exception as exc:
-                if isinstance(exc, XdlError):
-                    err_type = exc.error_type
-                    err_msg = exc.message
-                    retry_after = exc.retry_after_sec
-                else:
-                    err_type, err_msg, retry_after = classify_download_error(
-                        str(exc), used_proxy=self.proxy_router.is_protected(username)
+            if only_user:
+                norm = only_user.strip().lstrip("@").lower()
+                acct = self.store.get_account(norm)
+                if acct is None:
+                    acct = self.store.upsert_account(
+                        norm,
+                        protected=norm in self.cfg.protected_accounts,
+                        enabled=True,
+                        media_type=self.cfg.default_media_type,
+                        max_duration=self.cfg.default_max_duration,
                     )
-                errors.append(f"@{username}: {redact_text(err_msg)}")
-                logger.warning("Incremental probe failed for @%s: %s", username, redact_text(err_msg))
-                if err_type == ErrorType.RATE_LIMIT_429:
-                    cd = now_ts + max(float(self.cfg.rate_limit_cooldown_sec), float(retry_after or 0))
-                    self.store.set_state("x_cooldown_until", str(cd))
+                accounts = [acct]
+            else:
+                accounts = self.store.list_accounts(enabled_only=True)
+
+            backfills_enqueued = 0
+            light_enqueued = 0
+            heavy_enqueued = 0
+            accounts_synced = 0
+            errors: list[str] = []
+            auto_disabled_accounts: list[str] = []
+            timed_out_accounts: list[str] = []
+            rate_limited = False
+            rate_limited_skipped = 0
+            interrupted_by_stop = False
+
+            probe_fn = None
+            classify_fn = None
+            cookies_file = self._materialize_cookies_safe()
+
+            for idx, acct in enumerate(accounts):
+                if only_user is None and self._sync_stop_event.is_set():
+                    interrupted_by_stop = True
+                    logger.info(
+                        "Incremental sync interrupted by shutdown signal at account %d/%d",
+                        idx,
+                        len(accounts),
+                    )
                     break
-                continue
 
-            accounts_synced += 1
-            if not probed:
-                self.store.update_account_sync_marker(username)
-                continue
-
-            classification = classify_fn(probed, self.cfg, is_new_account_backfill=False)
-            tier_val = str(getattr(classification.tier, "value", classification.tier)).strip().lower()
-            batch_is_heavy = tier_val == "heavy"
-            reasons_str = ", ".join(str(r) for r in (getattr(classification, "reasons", None) or []))
-
-            total_tweets = len(probed)
-            total_bytes = int(getattr(classification, "total_bytes", 0) or 0)
-            size_limit_bytes = int(self.cfg.heavy_size_mb_threshold) * 1024 * 1024
-            split_4k_only = (
-                batch_is_heavy
-                and bool(getattr(classification, "has_4k", False))
-                and total_tweets < int(self.cfg.heavy_count_threshold)
-                and total_bytes <= size_limit_bytes
-                and any(bool(getattr(pt, "is_4k", False)) for pt in probed)
-            )
-
-            max_tid: str | None = None
-            for pt in probed:
-                tid_str = str(getattr(pt, "tweet_id", "")).strip()
-                if not tid_str:
+                username = str(acct["username"]).strip().lstrip("@").lower()
+                if not bool(acct.get("backfill_completed", 0)):
+                    tid = self.store.enqueue_backfill_task(
+                        username,
+                        payload={
+                            "media_type": acct.get("media_type") or self.cfg.default_media_type,
+                            "max_duration": int(acct.get("max_duration") or self.cfg.default_max_duration or 0),
+                        },
+                    )
+                    self._ensure_backfill_heavy(tid)
+                    backfills_enqueued += 1
+                    accounts_synced += 1
                     continue
-                if max_tid is None or tid_str > max_tid:
-                    max_tid = tid_str
 
-                pt_is_4k = bool(getattr(pt, "is_4k", False))
-                is_heavy = pt_is_4k if split_4k_only else batch_is_heavy
+                if probe_fn is None:
+                    probe_fn = self._get_probe_fn()
+                if classify_fn is None:
+                    classify_fn = self._get_classify_fn()
 
-                enqueued_id = self.store.enqueue_tweet_task(
-                    username,
-                    tid_str,
-                    tweet_url=str(getattr(pt, "tweet_url", "") or f"https://x.com/{username}/status/{tid_str}"),
-                    tweet_created_at=str(getattr(pt, "tweet_date", "") or ""),
-                    is_heavy=is_heavy,
-                    heavy_reason=reasons_str if is_heavy else "",
-                    estimated_bytes=int(getattr(pt, "estimated_bytes", 0) or 0),
-                    media_count=len(getattr(pt, "media", None) or []),
-                    max_width=int(getattr(pt, "max_width", 0) or 0),
-                    max_height=int(getattr(pt, "max_height", 0) or 0),
-                    max_retries=int(self.cfg.max_retries),
-                    payload={
-                        "media_type": acct.get("media_type") or self.cfg.default_media_type,
-                        "max_duration": int(acct.get("max_duration") or self.cfg.default_max_duration or 0),
-                    },
-                )
-                if enqueued_id is not None:
-                    if is_heavy:
-                        heavy_enqueued += 1
+                try:
+                    proxy_url = self.proxy_router.resolve_proxy(username)
+                    completed_ids = self.store.get_completed_tweet_ids(username)
+                    probed = probe_fn(
+                        username,
+                        self.cfg,
+                        completed_tweet_ids=completed_ids,
+                        proxy_url=proxy_url,
+                        cookies_file=cookies_file,
+                    )
+                except Exception as exc:
+                    if isinstance(exc, XdlError):
+                        err_type = exc.error_type
+                        err_msg = exc.message
+                        retry_after = exc.retry_after_sec
                     else:
-                        light_enqueued += 1
+                        err_type, err_msg, retry_after = classify_download_error(
+                            str(exc), used_proxy=self.proxy_router.is_protected(username)
+                        )
+                    safe_err_msg = redact_text(err_msg)
+                    errors.append(f"@{username}: {safe_err_msg}")
 
-            self.store.update_account_sync_marker(username, last_tweet_id=max_tid)
+                    if err_type == ErrorType.RATE_LIMIT_429:
+                        cd_base = max(now_ts, float(self.time_fn()))
+                        cooldown_sec = max(float(self.cfg.rate_limit_cooldown_sec), float(retry_after or 0))
+                        self.store.set_state("x_cooldown_until", str(cd_base + cooldown_sec))
+                        rate_limited = True
+                        rate_limited_skipped = max(0, len(accounts) - idx - 1)
+                        logger.warning(
+                            "Incremental sync hit rate limit on @%s; pausing sync for %.0fs and skipping %d remaining accounts: %s",
+                            username,
+                            cooldown_sec,
+                            rate_limited_skipped,
+                            safe_err_msg,
+                        )
+                        break
 
-        next_sync: float | None = None
-        if only_user is None:
-            next_sync = now_ts + float(self.cfg.sync_interval_hours) * 3600.0
-            self.store.set_state("last_incremental_sync_at", str(now_ts))
-            self.store.set_state("next_incremental_sync_at", str(next_sync))
+                    if err_type == ErrorType.NETWORK_TIMEOUT:
+                        timed_out_accounts.append(username)
+                        logger.warning(
+                            "Incremental probe timed out for @%s; skipping for this round: %s",
+                            username,
+                            safe_err_msg,
+                        )
+                        continue
 
-        return {
-            "skipped": False,
-            "accounts_synced": accounts_synced,
-            "backfills_enqueued": backfills_enqueued,
-            "light_enqueued": light_enqueued,
-            "heavy_enqueued": heavy_enqueued,
-            "errors": errors,
-            "next_incremental_sync_at": next_sync,
-        }
+                    if is_account_unavailable_error(err_type, safe_err_msg):
+                        is_prot = bool(acct.get("protected")) or self.proxy_router.is_protected(username)
+                        if is_prot:
+                            self.store.record_account_probe_failure(
+                                username,
+                                error_type=err_type,
+                                error_message=safe_err_msg,
+                                threshold=int(self.cfg.account_disable_threshold),
+                                is_protected=True,
+                            )
+                            logger.info(
+                                "Protected account @%s probe returned %s (%s); keeping enabled (exempt from auto-disable)",
+                                username,
+                                err_type.value,
+                                safe_err_msg,
+                            )
+                        else:
+                            rec = self.store.record_account_probe_failure(
+                                username,
+                                error_type=err_type,
+                                error_message=safe_err_msg,
+                                threshold=int(self.cfg.account_disable_threshold),
+                                is_protected=False,
+                            )
+                            if rec["auto_disabled"]:
+                                auto_disabled_accounts.append(username)
+                                logger.warning(
+                                    "Auto-disabled account @%s after %d consecutive unavailable probe failures (%s): %s",
+                                    username,
+                                    rec["consecutive_probe_failures"],
+                                    err_type.value,
+                                    safe_err_msg,
+                                )
+                            else:
+                                logger.warning(
+                                    "Unavailable probe failure for @%s (%d/%d): %s",
+                                    username,
+                                    rec["consecutive_probe_failures"],
+                                    int(self.cfg.account_disable_threshold),
+                                    safe_err_msg,
+                                )
+                        continue
+
+                    logger.warning("Incremental probe failed for @%s: %s", username, safe_err_msg)
+                    continue
+
+                accounts_synced += 1
+                if not probed:
+                    self.store.update_account_sync_marker(username)
+                    continue
+
+                classification = classify_fn(probed, self.cfg, is_new_account_backfill=False)
+                tier_val = str(getattr(classification.tier, "value", classification.tier)).strip().lower()
+                batch_is_heavy = tier_val == "heavy"
+                reasons_str = ", ".join(str(r) for r in (getattr(classification, "reasons", None) or []))
+
+                total_tweets = len(probed)
+                total_bytes = int(getattr(classification, "total_bytes", 0) or 0)
+                size_limit_bytes = int(self.cfg.heavy_size_mb_threshold) * 1024 * 1024
+                split_4k_only = (
+                    batch_is_heavy
+                    and bool(getattr(classification, "has_4k", False))
+                    and total_tweets < int(self.cfg.heavy_count_threshold)
+                    and total_bytes <= size_limit_bytes
+                    and any(bool(getattr(pt, "is_4k", False)) for pt in probed)
+                )
+
+                max_tid: str | None = None
+                for pt in probed:
+                    tid_str = str(getattr(pt, "tweet_id", "")).strip()
+                    if not tid_str:
+                        continue
+                    if max_tid is None or tid_str > max_tid:
+                        max_tid = tid_str
+
+                    pt_is_4k = bool(getattr(pt, "is_4k", False))
+                    is_heavy = pt_is_4k if split_4k_only else batch_is_heavy
+
+                    enqueued_id = self.store.enqueue_tweet_task(
+                        username,
+                        tid_str,
+                        tweet_url=str(getattr(pt, "tweet_url", "") or f"https://x.com/{username}/status/{tid_str}"),
+                        tweet_created_at=str(getattr(pt, "tweet_date", "") or ""),
+                        is_heavy=is_heavy,
+                        heavy_reason=reasons_str if is_heavy else "",
+                        estimated_bytes=int(getattr(pt, "estimated_bytes", 0) or 0),
+                        media_count=len(getattr(pt, "media", None) or []),
+                        max_width=int(getattr(pt, "max_width", 0) or 0),
+                        max_height=int(getattr(pt, "max_height", 0) or 0),
+                        max_retries=int(self.cfg.max_retries),
+                        payload={
+                            "media_type": acct.get("media_type") or self.cfg.default_media_type,
+                            "max_duration": int(acct.get("max_duration") or self.cfg.default_max_duration or 0),
+                        },
+                    )
+                    if enqueued_id is not None:
+                        if is_heavy:
+                            heavy_enqueued += 1
+                        else:
+                            light_enqueued += 1
+
+                self.store.update_account_sync_marker(username, last_tweet_id=max_tid)
+
+            next_sync: float | None = None
+            if only_user is None and not interrupted_by_stop:
+                next_sync = now_ts + float(self.cfg.sync_interval_hours) * 3600.0
+                self.store.set_state("last_incremental_sync_at", str(now_ts))
+                self.store.set_state("next_incremental_sync_at", str(next_sync))
+
+            return {
+                "skipped": False,
+                "interrupted": interrupted_by_stop,
+                "accounts_synced": accounts_synced,
+                "backfills_enqueued": backfills_enqueued,
+                "light_enqueued": light_enqueued,
+                "heavy_enqueued": heavy_enqueued,
+                "errors": errors,
+                "auto_disabled_accounts": auto_disabled_accounts,
+                "timed_out_accounts": timed_out_accounts,
+                "rate_limited": rate_limited,
+                "rate_limited_skipped": rate_limited_skipped,
+                "next_incremental_sync_at": next_sync,
+            }
+        finally:
+            if marked_in_progress:
+                try:
+                    self.store.set_state("sync_in_progress", "false")
+                    self.store.set_state("sync_finished_at", str(float(self.time_fn())))
+                except sqlite3.ProgrammingError:
+                    pass
+            self._sync_exec_lock.release()
 
     def _has_disk_headroom(self) -> bool:
         temp_dir = self.cfg.temp_dir or (self.cfg.xdl_home / "tmp")
@@ -651,7 +822,7 @@ class Scheduler:
         if not claimed:
             return 0
 
-        cookies_file = materialize_cookies_file(self.cfg)
+        cookies_file = self._materialize_cookies_safe()
         with ThreadPoolExecutor(max_workers=len(claimed)) as pool:
             futures = [
                 pool.submit(self._run_one_light_task, task, now_ts=now_ts, cookies_file=cookies_file)
@@ -1343,13 +1514,21 @@ class Scheduler:
             "exit_code": batch_result.get("exit_code"),
         }
 
-    def run_tick(self, *, now: float | None = None) -> dict[str, Any]:
-        """Execute a single scheduler tick: lease reclaim, retries, due sync, Altare, light pool, Box, keepalive."""
+    def run_tick(self, *, now: float | None = None, async_sync: bool = True) -> dict[str, Any]:
+        """Execute a single scheduler tick: lease reclaim, retries, non-blocking sync, Altare, light pool, Box, keepalive."""
         now_ts = float(self.time_fn()) if now is None else float(now)
         self.store.set_state("flexus_last_heartbeat_at", str(now_ts))
 
         reclaimed_leases = self.store.reclaim_expired_leases(now=now_ts, cfg=self.cfg)
         promoted = self.store.promote_due_retries(now=now_ts)
+
+        sync_result: dict[str, Any] | None = None
+        sync_round_just_finished = False
+        with self._sync_state_lock:
+            if self._pending_sync_result is not None:
+                sync_result = self._pending_sync_result
+                self._pending_sync_result = None
+                sync_round_just_finished = not bool(sync_result.get("skipped"))
 
         next_sync_raw = self.store.get_state("next_incremental_sync_at")
         sync_due = True
@@ -1359,11 +1538,30 @@ class Scheduler:
             except ValueError:
                 sync_due = True
 
-        sync_result: dict[str, Any] | None = None
-        sync_round_just_finished = False
-        if sync_due:
-            sync_result = self.run_incremental_sync(now=now_ts)
-            sync_round_just_finished = not bool(sync_result.get("skipped"))
+        in_cooldown = False
+        cooldown_until = 0.0
+        cooldown_raw = self.store.get_state("x_cooldown_until")
+        if cooldown_raw:
+            try:
+                cooldown_until = float(cooldown_raw)
+                in_cooldown = cooldown_until > now_ts
+            except ValueError:
+                in_cooldown = False
+
+        sync_started = False
+        if sync_due and not self.is_sync_running():
+            if in_cooldown:
+                if sync_result is None:
+                    sync_result = {
+                        "skipped": True,
+                        "reason": "x_cooldown",
+                        "cooldown_until": cooldown_until,
+                    }
+            elif async_sync:
+                sync_started = self._start_incremental_sync_async(now=now_ts)
+            else:
+                sync_result = self.run_incremental_sync(now=now_ts)
+                sync_round_just_finished = not bool(sync_result.get("skipped"))
 
         altare_result: dict[str, Any] | None = None
         if self.cfg.altare_enabled:
@@ -1381,6 +1579,8 @@ class Scheduler:
             "reclaimed_leases": reclaimed_leases,
             "promoted_retries": promoted,
             "sync_result": sync_result,
+            "sync_started": sync_started,
+            "sync_running": self.is_sync_running(),
             "altare_result": altare_result,
             "light_dispatched": light_dispatched,
             "heavy_result": heavy_result,
@@ -1390,10 +1590,12 @@ class Scheduler:
     def run_forever(self, *, poll_interval_sec: float = 15.0) -> None:
         """Run startup recovery and loop ticks until SIGTERM or SIGINT."""
         stop_event = threading.Event()
+        self._sync_stop_event.clear()
 
         def _handle_stop(signum: int, _frame: Any) -> None:
             logger.info("Received signal %s; stopping scheduler...", signum)
             stop_event.set()
+            self._sync_stop_event.set()
 
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGTERM, _handle_stop)
@@ -1408,6 +1610,8 @@ class Scheduler:
                     logger.error("Scheduler tick error: %s", redact_text(str(exc)), exc_info=True)
                 stop_event.wait(max(0.5, float(poll_interval_sec)))
         finally:
+            self._sync_stop_event.set()
+            self.wait_for_sync(timeout=5.0)
             try:
                 self.box_controller.ensure_orphan_asleep()
             except Exception as exc:
@@ -1429,7 +1633,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.once:
             scheduler.startup_recover()
-            scheduler.run_tick()
+            scheduler.run_tick(async_sync=False)
         else:
             scheduler.run_forever(poll_interval_sec=args.poll_interval)
     finally:

@@ -73,6 +73,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     acct_list = acct_sub.add_parser("list", help="List configured accounts")
     acct_list.add_argument("--enabled-only", action="store_true", help="Only show enabled accounts")
+    acct_list.add_argument("--disabled-only", action="store_true", help="Only show disabled accounts")
+
+    acct_enable = acct_sub.add_parser("enable", help="Re-enable a disabled watched account")
+    acct_enable.add_argument("username", type=str, help="X username to enable")
+
+    acct_disable = acct_sub.add_parser("disable", help="Disable a watched account")
+    acct_disable.add_argument("username", type=str, help="X username to disable")
+    acct_disable.add_argument("--reason", type=str, default=None, help="Optional disable reason")
 
     acct_rm = acct_sub.add_parser("remove", help="Remove a watched account")
     acct_rm.add_argument("username", type=str, help="X username to remove")
@@ -158,7 +166,12 @@ def _handle_command(
             "box_last_keepalive_at": store.get_state("box_last_keepalive_at", ""),
             "box_keepalive_fail_count": store.get_state("box_keepalive_fail_count", "0"),
             "box_total_awake_seconds_month": store.get_state("box_total_awake_seconds_month", "0"),
+            "last_incremental_sync_at": store.get_state("last_incremental_sync_at", ""),
             "next_incremental_sync_at": store.get_state("next_incremental_sync_at", ""),
+            "sync_in_progress": (store.get_state("sync_in_progress", "false") or "false").strip().lower()
+            in {"1", "true", "yes", "on"},
+            "sync_started_at": store.get_state("sync_started_at", ""),
+            "sync_finished_at": store.get_state("sync_finished_at", ""),
             "x_cooldown_until": store.get_state("x_cooldown_until", ""),
             "flexus_last_heartbeat_at": store.get_state("flexus_last_heartbeat_at", ""),
             "altare_status": store.get_state("altare_status", "unknown"),
@@ -204,12 +217,23 @@ def _handle_command(
             protected_accounts=cfg.protected_accounts,
             altare_batch_max_bytes=int(cfg.altare_batch_max_bytes),
         )
+        disabled_accounts = [
+            {
+                "username": acct.get("username", ""),
+                "consecutive_probe_failures": int(acct.get("consecutive_probe_failures") or 0),
+                "disabled_reason": acct.get("disabled_reason", ""),
+                "disabled_at": acct.get("disabled_at", ""),
+                "last_probe_error": acct.get("last_probe_error", ""),
+            }
+            for acct in store.list_disabled_accounts()
+        ]
         return 0, {
             "node": node_info,
             "queue": summary,
             "state": box_state,
             "altare": altare_info,
             "nodes": nodes_stats,
+            "disabled_accounts": disabled_accounts,
         }
 
     if cmd == "account":
@@ -223,8 +247,33 @@ def _handle_command(
             )
             return 0, acct
         if args.account_cmd == "list":
-            accounts = store.list_accounts(enabled_only=bool(args.enabled_only))
+            if bool(getattr(args, "disabled_only", False)):
+                accounts = store.list_disabled_accounts()
+            else:
+                accounts = store.list_accounts(enabled_only=bool(args.enabled_only))
             return 0, {"accounts": accounts, "count": len(accounts)}
+        if args.account_cmd == "enable":
+            acct = store.set_account_enabled(args.username, True)
+            if acct is None:
+                return 1, {
+                    "username": args.username.strip().lstrip("@").lower(),
+                    "enabled": False,
+                    "error": "account_not_found",
+                }
+            return 0, acct
+        if args.account_cmd == "disable":
+            acct = store.set_account_enabled(
+                args.username,
+                False,
+                reason=args.reason or "manual_disabled",
+            )
+            if acct is None:
+                return 1, {
+                    "username": args.username.strip().lstrip("@").lower(),
+                    "enabled": False,
+                    "error": "account_not_found",
+                }
+            return 0, acct
         if args.account_cmd == "remove":
             removed = _remove_account(store, args.username)
             return (0 if removed else 1), {
