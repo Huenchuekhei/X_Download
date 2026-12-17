@@ -426,7 +426,7 @@ function applyServerState(data) {
     syncSettingsInputs();
   }
 
-  state.selected = new Set([...state.selected].filter((id) => state.queue.some((item) => item.id === id)));
+  state.selected = new Set([...state.selected].filter((id) => state.queue.some((item) => !item.centralQueue && item.id === id)));
   state.failedSelected = new Set(
     [...state.failedSelected].filter((id) => state.failures.some((f) => f.id === id && f.status !== "done"))
   );
@@ -1582,7 +1582,7 @@ function visibleItems() {
     } else if (state.filter !== "all" && item.status !== state.filter) {
       return false;
     }
-    if (query && !item.user.toLowerCase().includes(query)) return false;
+    if (query && !item.user.toLowerCase().includes(query) && !String(item.tweetId || "").toLowerCase().includes(query)) return false;
     return true;
   });
   if (state.sortKey) {
@@ -1614,9 +1614,31 @@ function filesCellHtml(item) {
   return bits.join("");
 }
 
+function formatNodeLabel(node) {
+  const raw = String(node || "").trim().toLowerCase();
+  if (!raw) return "";
+  if (raw.startsWith("altare")) return "Altare";
+  if (raw === "flexus" || raw === "sg1" || raw === "hk-flexus") return "Flexus";
+  if (raw.startsWith("box")) return "Box";
+  return String(node).trim();
+}
+
 function itemMetaText(item) {
   const total = Number(item.downloadedTotal ?? item.files) || 0;
   const parts = [];
+  if (item.centralQueue || item.taskKind === "tweet") {
+    if (item.tweetId) parts.push(`ID ${item.tweetId}`);
+    const nodeLabel = formatNodeLabel(item.assignedNode);
+    if (nodeLabel) parts.push(`节点 ${nodeLabel}`);
+    if (item.queueStatus === "FAILED_RETRYABLE") {
+      const retries = Number(item.retryCount || 0);
+      const maxR = Number(item.maxRetries || 0);
+      parts.push(maxR > 0 ? `重试中 ${retries}/${maxR}` : "等待重试");
+    }
+    if (total > 0) parts.push(`${total} 个媒体`);
+    if (item.lastRunAt) parts.push(shortWhen(item.lastRunAt));
+    return parts.join(" · ") || (item.status === "waiting" ? "待调度" : "—");
+  }
   if (total > 0) parts.push(`${total} 个媒体`);
   if (item.lastRunAt) parts.push(String(item.lastRunAt).slice(5, 16));
   return parts.join(" · ") || (item.status === "waiting" ? "待抓取" : "—");
@@ -1628,27 +1650,48 @@ function itemFilterPillHtml(item) {
 }
 
 function itemKindPillHtml(item) {
-  return item.taskKind === "tweet" ? '<span class="q-kind-pill">单条推文</span>' : "";
+  if (item.taskKind === "tweet") {
+    return '<span class="q-kind-pill q-kind-single">单条推文</span>';
+  }
+  return '<span class="q-kind-pill q-kind-monitor">博主监控</span>';
 }
 
 function rowHtml(item) {
-  const checked = state.selected.has(item.id) ? "checked" : "";
+  const isCentral = Boolean(item.centralQueue);
+  const checked = !isCentral && state.selected.has(item.id) ? "checked" : "";
   const pct = Math.round(item.progress || 0);
   const fillClass = item.status === "done" ? "done" : item.status === "failed" ? "failed" : "";
   const statusText = (item.status === "failed" || item.status === "paused_disk_full") && item.error
     ? `<span class="st st-${item.status}" title="${escapeHtml(item.error)}">${STATUS_LABEL[item.status] || item.status}</span>`
     : `<span class="st st-${item.status}">${STATUS_LABEL[item.status] || item.status}</span>`;
+  const driveLink = item.driveUrl
+    ? `<a class="iconbtn q-drive-link" href="${escapeHtml(item.driveUrl)}" target="_blank" rel="noopener noreferrer" title="打开 Google Drive 链接" aria-label="打开 Google Drive 链接">Drive</a>`
+    : "";
+  const zipBtn = isCentral
+    ? ""
+    : `<button class="iconbtn" data-act="zip" data-id="${item.id}" type="button" title="打包 ZIP 下载" aria-label="打包下载 ${escapeHtml(item.user)}">${ICON_ZIP}</button>`;
   const retryBtn = item.status === "failed"
     ? `<button class="iconbtn" data-act="retry" data-id="${item.id}" type="button" title="重试" aria-label="重试 ${escapeHtml(item.user)}">
          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 4v7h-7"/></svg>
        </button>`
     : "";
+  const removeBtn = isCentral
+    ? ""
+    : `<button class="iconbtn danger" data-act="remove" data-id="${item.id}" type="button" title="移除" aria-label="移除 ${escapeHtml(item.user)}">
+         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+       </button>`;
+  const gripHtml = isCentral
+    ? '<span class="qcell q-grip is-locked" aria-hidden="true"></span>'
+    : `<span class="qcell q-grip" title="拖拽调整顺序" aria-hidden="true">
+         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01"/></svg>
+       </span>`;
+  const checkHtml = isCentral
+    ? '<label class="qcell q-check"><input class="m-check" type="checkbox" disabled title="单条推文由中央队列调度" aria-label="单条推文不可批量删除"></label>'
+    : `<label class="qcell q-check"><input class="m-check" type="checkbox" data-act="select" data-id="${item.id}" ${checked} aria-label="选择 ${escapeHtml(item.user)}"></label>`;
   const initial = (item.user || "?").slice(0, 1);
-  return `<div class="qrow${item.status === "active" ? " is-active" : ""}" data-id="${item.id}" draggable="true">
-    <span class="qcell q-grip" title="拖拽调整顺序" aria-hidden="true">
-      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01"/></svg>
-    </span>
-    <label class="qcell q-check"><input class="m-check" type="checkbox" data-act="select" data-id="${item.id}" ${checked} aria-label="选择 ${escapeHtml(item.user)}"></label>
+  return `<div class="qrow${item.status === "active" ? " is-active" : ""}" data-id="${item.id}" draggable="${isCentral ? "false" : "true"}">
+    ${gripHtml}
+    ${checkHtml}
     <button class="qcell q-user" data-act="detail" data-id="${item.id}" type="button" title="查看 @${escapeHtml(item.user)} 详情">
       <span class="avatar" aria-hidden="true">${escapeHtml(initial)}</span>
       <span class="q-who">
@@ -1660,12 +1703,11 @@ function rowHtml(item) {
     <span class="qcell q-progress"><span class="track"><span class="fill ${fillClass}" style="transform:scaleX(${pct / 100})"></span></span><span class="pct">${pct}%</span></span>
     <span class="qcell q-files">${filesCellHtml(item)}</span>
     <span class="qcell q-ops">
-      <button class="iconbtn" data-act="zip" data-id="${item.id}" type="button" title="打包 ZIP 下载" aria-label="打包下载 ${escapeHtml(item.user)}">${ICON_ZIP}</button>
+      ${driveLink}
+      ${zipBtn}
       <button class="iconbtn" data-act="logs" data-id="${item.id}" type="button" title="查看日志" aria-label="查看 ${escapeHtml(item.user)} 日志">${ICON_LOGS}</button>
       ${retryBtn}
-      <button class="iconbtn danger" data-act="remove" data-id="${item.id}" type="button" title="移除" aria-label="移除 ${escapeHtml(item.user)}">
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
-      </button>
+      ${removeBtn}
     </span>
   </div>`;
 }
@@ -1712,9 +1754,17 @@ function patchRow(row, item) {
   const wantSub = `<span class="q-meta">${escapeHtml(itemMetaText(item))}</span>${itemKindPillHtml(item)}${itemFilterPillHtml(item)}`;
   if (subline && subline.innerHTML !== wantSub) subline.innerHTML = wantSub;
 
-  row.querySelector("input[data-act=select]").checked = state.selected.has(item.id);
+  const selChk = row.querySelector("input[data-act=select]");
+  if (selChk) selChk.checked = state.selected.has(item.id);
   const hasRetry = Boolean(row.querySelector("[data-act=retry]"));
-  if ((item.status === "failed") !== hasRetry) {
+  const driveLinkEl = row.querySelector(".q-drive-link");
+  const hasDriveLink = Boolean(driveLinkEl);
+  const wantDriveUrl = String(item.driveUrl || "");
+  if (
+    (item.status === "failed") !== hasRetry
+    || hasDriveLink !== Boolean(wantDriveUrl)
+    || (hasDriveLink && (driveLinkEl.getAttribute("href") || "") !== wantDriveUrl)
+  ) {
     const holder = document.createElement("div");
     holder.innerHTML = rowHtml(item);
     const fresh = holder.firstElementChild;
@@ -1744,14 +1794,14 @@ function render() {
   $("c-failed").textContent = counts.failed;
 
   els.btnDeleteSelected.disabled = state.selected.size === 0;
-  const visibleIds = items.map((item) => item.id);
-  els.selectAll.checked = visibleIds.length > 0 && visibleIds.every((id) => state.selected.has(id));
+  const selectableIds = items.filter((item) => !item.centralQueue).map((item) => item.id);
+  els.selectAll.checked = selectableIds.length > 0 && selectableIds.every((id) => state.selected.has(id));
 
   [["user", "sort-user-arrow"], ["progress", "sort-progress-arrow"], ["files", "sort-files-arrow"]].forEach(([key, id]) => {
     $(id).textContent = state.sortKey === key ? (state.sortDir === 1 ? "▲" : "▼") : "";
   });
 
-  const startable = state.queue.some((item) => item.status === "waiting" || item.status === "paused" || item.status === "paused_disk_full");
+  const startable = state.queue.some((item) => !item.centralQueue && (item.status === "waiting" || item.status === "paused" || item.status === "paused_disk_full"));
   els.btnStart.disabled = !state.running && !startable;
   els.btnStart.classList.toggle("primary", !state.running);
   els.btnStart.classList.toggle("ghost", state.running);
@@ -2675,10 +2725,28 @@ function renderCloudSyncUI() {
 
 function drawerCountText(item) {
   const total = Number(item.downloadedTotal ?? item.files) || 0;
+  if (item.centralQueue) {
+    return `本次归档 ${total} 个媒体`;
+  }
   const tweets = drawerHistory && drawerHistory.summary ? Number(drawerHistory.summary.tweets) : null;
   let text = `累计 ${total} 个媒体`;
   if (tweets !== null) text += ` · ${tweets} 条推文`;
   return text;
+}
+
+function centralCompletedFileRowHtml(file, fallbackDriveUrl = "") {
+  const name = String(file.filename || file.name || file.file_id || "媒体文件");
+  const link = String(file.web_view_link || file.drive_url || file.cloudUrl || file.url || fallbackDriveUrl || "").trim();
+  const size = Number(file.size_bytes ?? file.size) || 0;
+  const sizeText = size > 0 ? formatBytes(size) : "";
+  const meta = [file.mime_type || "", link ? "Google Drive" : "已归档"].filter(Boolean).join(" · ");
+  return `<li class="media-row">
+    <span class="media-main">
+      <span class="media-name">${escapeHtml(name)}</span>
+      <span class="media-meta">${escapeHtml(meta)}${sizeText ? ` · ${escapeHtml(sizeText)}` : ""}</span>
+    </span>
+    ${link ? `<a class="linkbtn" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">Drive ↗</a>` : `<span class="fsize">${escapeHtml(sizeText || "—")}</span>`}
+  </li>`;
 }
 
 function mediaRowHtml(file) {
@@ -2697,8 +2765,26 @@ function mediaRowHtml(file) {
   </button></li>`;
 }
 
+function centralDrawerStateKey(item) {
+  return [
+    item.status || "",
+    item.queueStatus || "",
+    item.assignedNode || "",
+    item.driveUrl || "",
+    Array.isArray(item.completedFiles) ? item.completedFiles.length : 0,
+    item.error || "",
+  ].join("|");
+}
+
 function refreshDrawer(item) {
   const body = els.drawerBody;
+  if (item.centralQueue) {
+    const nextKey = centralDrawerStateKey(item);
+    if (body.dataset.centralKey !== nextKey) {
+      renderDrawer(item);
+      return;
+    }
+  }
   const statusValue = body.querySelector("[data-drawer-status]");
   const progressValue = body.querySelector("[data-drawer-progress]");
   const countsValue = body.querySelector("[data-drawer-counts]");
@@ -2708,20 +2794,63 @@ function refreshDrawer(item) {
 }
 
 function renderDrawer(item) {
+  const isCentral = Boolean(item.centralQueue);
   const isTweet = item.taskKind === "tweet";
   const url = (isTweet && item.targetUrl)
     ? item.targetUrl
     : `https://x.com/${item.user}${state.settings.mediaOnly ? "/media" : ""}`;
   const statusLine = (item.status === "failed" || item.status === "paused_disk_full") && item.error ? `${STATUS_LABEL[item.status] || item.status} · ${escapeHtml(item.error)}` : (STATUS_LABEL[item.status] || item.status);
+
+  if (isCentral) {
+    els.drawerBody.dataset.centralKey = centralDrawerStateKey(item);
+    const nodeLabel = formatNodeLabel(item.assignedNode);
+    const completedFiles = Array.isArray(item.completedFiles) ? item.completedFiles : [];
+    const nodeRow = nodeLabel ? `<dt>执行节点</dt><dd>${escapeHtml(nodeLabel)}</dd>` : "";
+    const driveRow = item.driveUrl
+      ? `<dt>Drive 链接</dt><dd><a class="linkbtn" href="${escapeHtml(item.driveUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.driveUrl)}</a></dd>`
+      : "";
+    const tweetIdRow = item.tweetId
+      ? `<dt>推文 ID</dt><dd class="mono">${escapeHtml(item.tweetId)}</dd>`
+      : "";
+    els.drawerBody.innerHTML = `
+      <dl class="kv">
+        <dt>任务类型</dt><dd>单条推文（非监控）</dd>
+        <dt>状态</dt><dd data-drawer-status>${statusLine}</dd>
+        <dt>进度</dt><dd data-drawer-progress>${Math.round(item.progress || 0)}%</dd>
+        ${tweetIdRow}
+        ${nodeRow}
+        ${driveRow}
+        <dt>归档统计</dt><dd data-drawer-counts>${drawerCountText(item)}</dd>
+        <dt>目标页面</dt><dd><a class="linkbtn" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a></dd>
+      </dl>
+      <div class="drawer-section-head">
+        <p class="drawer-section-title">云端归档文件</p>
+      </div>
+      ${completedFiles.length > 0 ? `<ul class="filelist">${completedFiles.map((f) => centralCompletedFileRowHtml(f, item.driveUrl)).join("")}</ul>` : '<p class="drawer-note">暂无云端归档文件记录。</p>'}
+      <div class="drawer-actions">
+        ${item.driveUrl ? `<a class="btn primary btn-sm" href="${escapeHtml(item.driveUrl)}" target="_blank" rel="noopener noreferrer">打开 Drive ↗</a>` : ""}
+        <button class="btn ghost btn-sm" data-drawer-act="view-logs" type="button">查看日志</button>
+        ${item.status === "failed" ? '<button class="btn primary btn-sm" data-drawer-act="retry" type="button">重试任务</button>' : ""}
+      </div>`;
+    return;
+  }
+
+  delete els.drawerBody.dataset.centralKey;
   const media = drawerHistoryOpen ? ((drawerHistory && drawerHistory.history) || []) : (Array.isArray(item.recentMedia) ? item.recentMedia : []);
   const filt = item.filterSummary || describeFilter(state.settings) || "不限";
   const scopeRow = isTweet ? `<dt>任务范围</dt><dd>单条推文${item.tweetId ? ` (${escapeHtml(item.tweetId)})` : ""}</dd>` : "";
+  const nodeRow = item.assignedNode ? `<dt>执行节点</dt><dd>${escapeHtml(formatNodeLabel(item.assignedNode))}</dd>` : "";
+  const driveRow = item.driveUrl
+    ? `<dt>Drive 链接</dt><dd><a class="linkbtn" href="${escapeHtml(item.driveUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.driveUrl)}</a></dd>`
+    : "";
 
   els.drawerBody.innerHTML = `
     <dl class="kv">
       <dt>状态</dt><dd data-drawer-status>${statusLine}</dd>
       <dt>进度</dt><dd data-drawer-progress>${Math.round(item.progress || 0)}%</dd>
       ${scopeRow}
+      ${nodeRow}
+      ${driveRow}
       <dt>筛选规则</dt><dd>${escapeHtml(filt)}</dd>
       <dt>归档统计</dt><dd data-drawer-counts>${drawerCountText(item)}</dd>
       <dt>目标页面</dt><dd><a class="linkbtn" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a></dd>
@@ -2749,12 +2878,15 @@ function openDrawer(id) {
   drawerId = id;
   drawerHistory = null;
   drawerHistoryOpen = false;
-  els.drawerTitle.textContent = item.taskKind === "tweet" ? `@${item.user} · 单条推文` : `@${item.user}`;
+  els.drawerTitle.textContent = item.centralQueue
+    ? `@${item.user} · 单条推文（非监控）`
+    : (item.taskKind === "tweet" ? `@${item.user} · 单条推文` : `@${item.user}`);
   renderDrawer(item);
   els.drawer.classList.remove("hidden");
   els.drawerBackdrop.classList.remove("hidden");
   syncOverlayScrollLock();
   $("drawer-close").focus();
+  if (item.centralQueue) return;
   api(`/api/history?user=${encodeURIComponent(item.user)}&limit=50`)
     .then((data) => {
       if (drawerMode !== "account" || drawerId !== id || !data) return;
@@ -2944,7 +3076,10 @@ function toast(message, kind) {
 function bindDragReorder() {
   els.queueList.addEventListener("dragstart", (event) => {
     const row = event.target.closest(".qrow");
-    if (!row) return;
+    if (!row || row.getAttribute("draggable") !== "true") {
+      event.preventDefault();
+      return;
+    }
     dragId = Number(row.dataset.id);
     row.classList.add("dragging");
     event.dataTransfer.effectAllowed = "move";
@@ -2974,7 +3109,7 @@ function bindDragReorder() {
         state.queue.splice(to, 0, moved);
         state.sortKey = null;
         render();
-        postState("/api/reorder", { ids: state.queue.map((entry) => entry.id) });
+        postState("/api/reorder", { ids: state.queue.filter((entry) => !entry.centralQueue).map((entry) => entry.id) });
       }
     }
     cleanupDrag();
@@ -3520,7 +3655,7 @@ function bindEvents() {
   });
 
   els.selectAll.addEventListener("change", () => {
-    const items = visibleItems();
+    const items = visibleItems().filter((item) => !item.centralQueue);
     if (els.selectAll.checked) items.forEach((item) => state.selected.add(item.id));
     else items.forEach((item) => state.selected.delete(item.id));
     render();
@@ -3642,11 +3777,11 @@ function bindEvents() {
     retryFailures(r.map((f) => f.id));
   });
   $("btn-clear-done").addEventListener("click", () => {
-    if (!state.queue.some((i) => i.status === "done")) { toast("没有已完成的账号", "warn"); return; }
+    if (!state.queue.some((i) => !i.centralQueue && i.status === "done")) { toast("没有可清除的已完成本地任务", "warn"); return; }
     postState("/api/clear-done").then((data) => { if (data) toast("已清除完成的账号", "ok"); });
   });
   els.btnDeleteSelected.addEventListener("click", () => {
-    const ids = [...state.selected];
+    const ids = [...state.selected].filter((id) => id > 0);
     if (ids.length) postState("/api/remove", { ids }).then((data) => { if (data) toast(`已移除 ${ids.length} 个账号`, "ok"); });
   });
 
@@ -4281,6 +4416,7 @@ function applyShortcutConfig(data) {
       : "";
     httpHint.classList.toggle("hidden", !isHttp);
   }
+  if ($("shortcut-single-url")) $("shortcut-single-url").textContent = `${origin}${data.singlePath || "/api/shortcut/single"}`;
   if ($("shortcut-inspect-url")) $("shortcut-inspect-url").textContent = `${origin}${data.inspectPath || "/api/shortcut/inspect"}`;
   if ($("shortcut-submit-url")) $("shortcut-submit-url").textContent = `${origin}${data.submitPath || "/api/shortcut/submit"}`;
   const authOn = data.authRequired !== false;
@@ -4302,6 +4438,7 @@ async function loadShortcutConfig() {
     applyShortcutConfig({
       authRequired: true,
       token: "",
+      singlePath: "/api/shortcut/single",
       inspectPath: "/api/shortcut/inspect",
       submitPath: "/api/shortcut/submit",
       installPath: "/shortcut",
@@ -4375,6 +4512,7 @@ function bindShortcutEvents() {
       applyShortcutConfig({
         authRequired: res.authRequired,
         token: res.token,
+        singlePath: "/api/shortcut/single",
         inspectPath: "/api/shortcut/inspect",
         submitPath: "/api/shortcut/submit",
       });
